@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Expense approvals</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Mulish:wght@500&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f3f5f9; --pink: #fde9ec; --card: #fff; --ink: #1e2430; --muted: #6b7280; --line: #e6e9ef;
+      --accent: #d9534f; --accent-2: #ec8a68; --maroon: #4a0d1a;
+      --green: #2e9d5b; --blue: #3489c6; --red: #d64545;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Barlow", system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+    button { font: inherit; cursor: pointer; border: none; background: none; color: inherit; }
+    button:disabled { opacity: .5; cursor: default; }
+
+    header { display: flex; align-items: center; gap: 14px; padding: 16px 40px; background: var(--card); border-bottom: 1px solid var(--line); }
+    header .brand { font-family: "Mulish", sans-serif; font-size: 1.3rem; color: var(--maroon); flex: 1; }
+    header .who small { color: var(--muted); text-transform: capitalize; }
+    main { max-width: 1000px; margin: 0 auto; padding: 28px 40px 60px; display: grid; gap: 20px; }
+
+    .card { background: var(--card); border-radius: 14px; padding: 22px 24px; box-shadow: 0 1px 3px rgba(16, 24, 40, .04); }
+    .card h2 { margin: 0 0 16px; font-size: 1.15rem; font-weight: 600; }
+    .primary { padding: 11px 24px; border-radius: 999px; color: #fff; font-weight: 600; background: linear-gradient(90deg, var(--accent), var(--accent-2)); box-shadow: 0 4px 12px rgba(217, 83, 79, .28); }
+    .pill { padding: 7px 18px; border: 1.5px solid var(--accent); color: var(--accent); border-radius: 999px; font-size: .8rem; letter-spacing: .04em; text-transform: uppercase; font-weight: 500; }
+    .pill:hover { background: #fdf0ef; }
+    .pill.approve { background: var(--accent); color: #fff; }
+    .pill.approve:hover { filter: brightness(1.05); }
+
+    .field span { display: block; color: var(--muted); font-size: .9rem; margin-bottom: 6px; }
+    .field input { width: 100%; font: inherit; padding: 11px 14px; border: 1.5px solid var(--line); border-radius: 10px; outline: none; }
+    .field input:focus { border-color: var(--accent); }
+    .new-form { display: grid; grid-template-columns: 180px 1fr auto; gap: 14px; align-items: end; }
+
+    table { width: 100%; border-collapse: collapse; }
+    th { text-align: left; font-size: .78rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    td { padding: 14px 12px; border-bottom: 1px solid var(--line); }
+    tr:last-child td { border-bottom: none; }
+    .amt { text-align: right; font-weight: 600; white-space: nowrap; }
+    .actions { text-align: right; white-space: nowrap; }
+    .actions button + button { margin-left: 8px; }
+    .muted { color: var(--muted); font-size: .9rem; }
+    .badge { font-family: Georgia, serif; font-size: .72rem; letter-spacing: .05em; padding: 2px 8px; border: 1px solid; border-radius: 3px; text-transform: uppercase; }
+    .badge.approved { color: var(--green); background: #effaf3; }
+    .badge.pending { color: var(--blue); background: #eef6fc; }
+    .badge.rejected { color: var(--red); background: #fdf0f0; }
+
+    .msg { padding: 12px 16px; border-radius: 10px; }
+    .msg.ok { background: #e8f6ee; color: #1f7a4a; }
+    .msg.error { background: #fdecec; color: #b3261e; }
+
+    .signin { min-height: 100vh; display: grid; grid-template-columns: 1.1fr 1fr; }
+    .signin .art { background: var(--pink); display: flex; align-items: center; padding: 60px 70px; }
+    .signin h1 { font-family: "Mulish", sans-serif; color: var(--maroon); font-size: 3.4rem; line-height: 1.1; margin: 0; font-weight: 500; }
+    .signin .side { display: grid; place-items: center; padding: 40px; }
+    .signin form { width: 100%; max-width: 360px; display: grid; gap: 18px; }
+    .signin form h2 { margin: 0; font-weight: 600; }
+    .signin .primary { padding: 13px; }
+    .err { color: #b3261e; margin: 0; }
+  </style>
+  <script src="https://unpkg.com/react@18.3.1/umd/react.development.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js" crossorigin></script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect, useCallback } = React;
+
+    // The session cookie is HttpOnly: the browser sends it, page code never sees it.
+    class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
+    async function api(path, options = {}) {
+      const res = await fetch(path, {
+        ...options,
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const detail = data && data.detail;
+        const msg = Array.isArray(detail)
+          ? detail.map(d => `${d.loc[d.loc.length - 1]}: ${d.msg}`).join("; ")
+          : detail || res.statusText;
+        throw new ApiError(msg, res.status);
+      }
+      return data;
+    }
+
+    function SignIn({ onSignedIn }) {
+      const [name, setName] = useState("");
+      const [password, setPassword] = useState("");
+      const [error, setError] = useState(null);
+      async function submit(e) {
+        e.preventDefault();
+        try {
+          onSignedIn(await api("/api/login", { method: "POST", body: JSON.stringify({ name, password }) }));
+        } catch (err) { setError(err.message); setPassword(""); }
+      }
+      return (
+        <div className="signin">
+          <div className="art"><h1>Expense<br />Approvals</h1></div>
+          <div className="side">
+            <form onSubmit={submit}>
+              <h2>Sign in</h2>
+              <label className="field"><span>Name</span>
+                <input value={name} onChange={e => setName(e.target.value)} autoComplete="username" autoFocus required />
+              </label>
+              <label className="field"><span>Password</span>
+                <input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" required />
+              </label>
+              {error && <p className="err">{error}</p>}
+              <button className="primary" type="submit">Sign in</button>
+            </form>
+          </div>
+        </div>
+      );
+    }
+
+    function App() {
+      const [me, setMe] = useState(undefined); // undefined = checking, null = signed out
+      const [expenses, setExpenses] = useState([]);
+      const [amount, setAmount] = useState("");
+      const [description, setDescription] = useState("");
+      const [message, setMessage] = useState(null);
+      const [busy, setBusy] = useState({}); // expense id -> true while a decision is in flight
+
+      const fail = err => { if (err.status === 401) setMe(null); else setMessage({ error: err.message }); };
+      const load = useCallback(() => { api("/api/expenses").then(setExpenses).catch(fail); }, []);
+
+      useEffect(() => { api("/api/me").then(setMe).catch(() => setMe(null)); }, []);
+      useEffect(() => { if (me) { setMessage(null); load(); } }, [me, load]);
+
+      async function signOut() {
+        await api("/api/logout", { method: "POST" }).catch(() => {});
+        setMe(null); setExpenses([]);
+      }
+
+      async function submit(e) {
+        e.preventDefault();
+        try {
+          await api("/api/expenses", { method: "POST", body: JSON.stringify({ amount, description }) });
+          setAmount(""); setDescription("");
+          setMessage({ ok: "Expense submitted." });
+          load();
+        } catch (err) { fail(err); }
+      }
+
+      async function decide(id, action) {
+        if (busy[id]) return; // the page avoids double clicks; the server is the real guard
+        setBusy(b => ({ ...b, [id]: true }));
+        try {
+          await api(`/api/expenses/${id}/${action}`, { method: "POST" });
+          setMessage({ ok: `Expense ${action === "approve" ? "approved" : "rejected"}.` });
+        } catch (err) { fail(err); }
+        setBusy(b => ({ ...b, [id]: false }));
+        load();
+      }
+
+      if (me === undefined) return null;
+      if (me === null) return <SignIn onSignedIn={setMe} />;
+
+      return (
+        <>
+          <header>
+            <span className="brand">Expense Approvals</span>
+            <span className="who">{me.name} <small>({me.role})</small></span>
+            <button className="pill" onClick={signOut}>Sign out</button>
+          </header>
+          <main>
+            <form className="card" onSubmit={submit}>
+              <h2>New expense</h2>
+              <div className="new-form">
+                <label className="field"><span>Amount ($)</span>
+                  <input type="number" step="0.01" min="0.01" value={amount} onChange={e => setAmount(e.target.value)} required />
+                </label>
+                <label className="field"><span>Description</span>
+                  <input value={description} onChange={e => setDescription(e.target.value)} maxLength={200} required />
+                </label>
+                <button className="primary" type="submit">Submit</button>
+              </div>
+            </form>
+
+            {message && <div className={`msg ${message.error ? "error" : "ok"}`}>{message.error || message.ok}</div>}
+
+            <div className="card">
+              <h2>{me.role === "manager" ? "All expenses" : "My expenses"}</h2>
+              {expenses.length === 0 ? <p className="muted">No expenses yet.</p> : (
+                <table>
+                  <thead><tr><th>By</th><th>Description</th><th>Status</th><th className="amt">Amount</th><th></th></tr></thead>
+                  <tbody>
+                    {expenses.map(x => (
+                      <tr key={x.id}>
+                        <td>{x.submitter_name}</td>
+                        <td>{x.description}</td>
+                        <td><span className={`badge ${x.status}`}>{x.status}</span>{x.decided_by_name && <span className="muted"> by {x.decided_by_name}</span>}</td>
+                        <td className="amt">${x.amount}</td>
+                        <td className="actions">
+                          {me.role === "manager" && x.status === "pending" && (
+                            x.submitter_id === me.id
+                              ? <span className="muted">Your own: another manager decides</span>
+                              : <>
+                                  <button className="pill approve" disabled={busy[x.id]} onClick={() => decide(x.id, "approve")}>Approve</button>
+                                  <button className="pill" disabled={busy[x.id]} onClick={() => decide(x.id, "reject")}>Reject</button>
+                                </>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </main>
+        </>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>

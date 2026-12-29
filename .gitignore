@@ -1,0 +1,14 @@
+# Local Python environment and caches
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Local database (holds password hashes and sessions)
+*.db
+
+# Editor / tool settings
+.claude/
+.DS_Store
+
+# Real demo passwords stay on this machine; the repo has seed_users.example.json
+backend/seed_users.json
