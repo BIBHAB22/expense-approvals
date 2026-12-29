@@ -30,11 +30,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Body, Cookie, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from assistant import parse_expense
+from assistant import parse_expense, parse_receipt
 
 HERE = Path(__file__).resolve().parent
 FRONTEND = HERE.parent / "frontend" / "index.html"
@@ -53,6 +53,17 @@ CREATE TABLE IF NOT EXISTS {name} (
     email          TEXT UNIQUE COLLATE NOCASE,   -- what people sign in with
     role           TEXT NOT NULL CHECK (role IN ('staff', 'manager', 'admin')),
     password_hash  TEXT NOT NULL
+);
+"""
+
+# A photo or PDF of the receipt, at most one per expense.
+RECEIPTS_TABLE = """
+CREATE TABLE IF NOT EXISTS {name} (
+    expense_id    INTEGER PRIMARY KEY REFERENCES expenses(id) ON DELETE CASCADE,
+    content_type  TEXT    NOT NULL
+                  CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp', 'application/pdf')),
+    data          BLOB    NOT NULL,
+    uploaded_at   TEXT    NOT NULL
 );
 """
 
@@ -85,7 +96,22 @@ CREATE TABLE IF NOT EXISTS expenses (
     CHECK (decided_by IS NULL OR decided_by <> submitter_id),
     CHECK ((status = 'pending') = (decided_by IS NULL))
 );
-"""
+""" + RECEIPTS_TABLE.format(name="receipts")
+
+RECEIPT_MAX_BYTES = 5 * 1024 * 1024
+
+
+def image_type(data: bytes) -> str | None:
+    """Trust the file's first bytes, not the name or the header the browser sent."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"%PDF-"):
+        return "application/pdf"
+    return None
 
 
 # ---------- passwords and tokens ----------
@@ -125,6 +151,16 @@ def init_db(db_path: str) -> None:
                 + "INSERT INTO users_new (id, name, role, password_hash)"
                   " SELECT id, name, role, password_hash FROM users;"
                   "DROP TABLE users; ALTER TABLE users_new RENAME TO users; COMMIT;"
+            )
+        # Receipts tables made before PDFs were allowed: rebuild with the wider check.
+        receipts_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'receipts'"
+        ).fetchone()[0]
+        if "application/pdf" not in receipts_sql:
+            conn.executescript(
+                "BEGIN;" + RECEIPTS_TABLE.format(name="receipts_new")
+                + "INSERT INTO receipts_new SELECT * FROM receipts;"
+                  "DROP TABLE receipts; ALTER TABLE receipts_new RENAME TO receipts; COMMIT;"
             )
 
 
@@ -230,6 +266,11 @@ class AssistantIn(BaseModel):
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
+class AssistantReceiptIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: Annotated[str, StringConstraints(max_length=20000)]
+
+
 # ---------- app ----------
 
 def create_app(db_path: str | None = None) -> FastAPI:
@@ -276,10 +317,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
             "decided_by_name": row["decided_by_name"],
             "decided_at": row["decided_at"],
             "created_at": row["created_at"],
+            "has_receipt": bool(row["has_receipt"]),
         }
 
     SELECT_EXPENSE = """
-        SELECT e.*, s.name AS submitter_name, d.name AS decided_by_name
+        SELECT e.*, s.name AS submitter_name, d.name AS decided_by_name,
+               EXISTS (SELECT 1 FROM receipts r WHERE r.expense_id = e.id) AS has_receipt
         FROM expenses e
         JOIN users s ON s.id = e.submitter_id
         LEFT JOIN users d ON d.id = e.decided_by
@@ -433,6 +476,55 @@ def create_app(db_path: str | None = None) -> FastAPI:
             )
         row = db.execute(SELECT_EXPENSE + " WHERE e.id = ?", (cur.lastrowid,)).fetchone()
         return expense_out(row)
+
+    @app.post("/api/assistant/receipt")
+    def assistant_receipt(body: AssistantReceiptIn, user=Depends(current_user)):
+        # The browser reads the photo (OCR) and sends the text; this picks out the total and the shop.
+        no_admin(user)
+        return parse_receipt(body.text)
+
+    @app.put("/api/expenses/{expense_id}/receipt", status_code=204)
+    def attach_receipt(
+        expense_id: int,
+        data: Annotated[bytes, Body()],
+        user=Depends(current_user),
+        db: sqlite3.Connection = Depends(get_db),
+    ):
+        no_admin(user)
+        row = db.execute("SELECT submitter_id, status FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Expense not found")
+        if row["submitter_id"] != user["id"]:
+            raise HTTPException(403, "You can only attach a receipt to your own expense")
+        if row["status"] != "pending":
+            raise HTTPException(409, f"Expense is already {row['status']}")
+        if len(data) > RECEIPT_MAX_BYTES:
+            raise HTTPException(413, "Receipts must be 5 MB or smaller")
+        kind = image_type(data)
+        if kind is None:
+            raise HTTPException(415, "Receipts must be a PDF, or a JPEG, PNG or WebP photo")
+        now = datetime.now(timezone.utc).isoformat()
+        with db:
+            db.execute(
+                "INSERT INTO receipts (expense_id, content_type, data, uploaded_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (expense_id) DO UPDATE SET content_type = excluded.content_type,"
+                " data = excluded.data, uploaded_at = excluded.uploaded_at",
+                (expense_id, kind, data, now),
+            )
+        return Response(status_code=204)
+
+    @app.get("/api/expenses/{expense_id}/receipt")
+    def get_receipt(expense_id: int, user=Depends(current_user), db: sqlite3.Connection = Depends(get_db)):
+        no_admin(user)
+        row = db.execute(
+            "SELECT e.submitter_id, r.content_type, r.data FROM expenses e"
+            " JOIN receipts r ON r.expense_id = e.id WHERE e.id = ?", (expense_id,)
+        ).fetchone()
+        # Staff may only see their own; a missing and a forbidden receipt look the same to them.
+        if row is None or (user["role"] != "manager" and row["submitter_id"] != user["id"]):
+            raise HTTPException(404, "Receipt not found")
+        return Response(row["data"], media_type=row["content_type"],
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/assistant/parse")
     def assistant_parse(body: AssistantIn, user=Depends(current_user)):

@@ -84,6 +84,21 @@ The microphone works in Chrome, Edge and Safari, on `localhost` or an `https://`
 Browsers block it on a plain `http://` network address such as `http://10.0.0.5:8765`.
 There, type the sentence instead, or share the app through an HTTPS tunnel.
 
+## Receipt scanning
+
+Click **Scan receipt** in the New expense box (or the camera in the assistant chat) and
+take a photo or choose a photo or PDF. PDF bills that contain text (most emailed bills) are
+read directly with [PDF.js](https://mozilla.github.io/pdf.js/); scanned PDFs and photos are
+read with [Tesseract.js](https://tesseract.projectnaptha.com/). Both are free and run in the
+browser, so no key is needed and the receipt isn't sent anywhere to be read. The assistant then picks the total ("Grand Total", "Net Amount",
+"Total"; not "Sub Total") and the shop name, and fills in the form. Check both, then Submit.
+
+The photo or PDF is attached to the expense: the submitter and managers can open it from the
+receipt icon in the list; other staff and the admin cannot. Photos are shrunk to about
+1600 px before upload. Receipts must be a PDF, JPEG, PNG or WebP of at most 5 MB, and can't be changed
+once the expense is decided. The first scan downloads the reader (about 10 MB), so it
+needs internet and takes a little longer. Clear printed receipts work best.
+
 ## Test
 
 ```bash
@@ -103,6 +118,9 @@ There, type the sentence instead, or share the app through an HTTPS tunnel.
 | GET | `/api/expenses` | managers see all, staff see their own |
 | POST | `/api/expenses` `{"amount": "42.50", "description": "Taxi"}` | staff and managers |
 | POST | `/api/expenses/{id}/approve` or `/reject` | managers, not on their own expense |
+| POST | `/api/assistant/receipt` `{"text": "...receipt text..."}` | staff and managers: finds the total and shop name, saves nothing |
+| PUT | `/api/expenses/{id}/receipt` (body: the photo) | the submitter, while the expense is pending |
+| GET | `/api/expenses/{id}/receipt` | the submitter and managers |
 | POST | `/api/assistant/parse` `{"text": "450 rupees for a taxi"}` | staff and managers: returns a draft amount and description, saves nothing |
 
 Errors: 401 not signed in or wrong password, 403 not allowed (wrong role, or own expense), 404 missing, 409 already decided or email taken, 422 bad input.

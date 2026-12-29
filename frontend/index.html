@@ -81,7 +81,19 @@
     .field span { display: block; color: var(--muted); font-size: .9rem; margin-bottom: 6px; }
     .field input { width: 100%; font: inherit; padding: 11px 14px; border: 1.5px solid var(--line); border-radius: 10px; outline: none; }
     .field input:focus { border-color: var(--accent); }
-    .new-form { display: grid; grid-template-columns: 180px 1fr auto; gap: 14px; align-items: end; }
+    .new-form { display: grid; grid-template-columns: 180px 1fr auto auto; gap: 14px; align-items: end; }
+    .scan { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 16px; border-radius: 999px;
+      border: 1.5px solid var(--accent); color: var(--accent); font-weight: 600; white-space: nowrap; }
+    .scan:hover { background: #fdf0ef; }
+    .receipt-pill { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 8px 0 6px; border-radius: 999px;
+      background: #effaf3; color: var(--green); font-weight: 600; white-space: nowrap; }
+    .receipt-pill img { width: 32px; height: 32px; object-fit: cover; border-radius: 50%; border: 1px solid #cfe9d8; }
+    .receipt-pill .spinner { margin: 0 4px 0 8px; }
+    .receipt-pill button { color: var(--muted); font-size: 1.2rem; padding: 0 6px; }
+    .spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin .8s linear infinite; display: inline-block; vertical-align: -3px; margin-right: 6px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .rcpt { display: inline-grid; place-items: center; vertical-align: -4px; margin-right: 6px; color: var(--accent); }
+    .rcpt:hover { color: var(--maroon); }
     .bot-fab { position: fixed; right: 28px; bottom: 28px; width: 60px; height: 60px; border-radius: 50%; color: #fff; font-size: 1.6rem;
       background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 6px 18px rgba(217, 83, 79, .35); }
     .bot-panel { position: fixed; right: 28px; bottom: 100px; width: 370px; height: 480px; display: flex; flex-direction: column;
@@ -201,6 +213,7 @@
       header, main { padding-left: 16px; padding-right: 16px; }
       .app { height: auto; } main > .card.list { overflow: visible; }
       .new-form, .user-form, .signin, .stats { grid-template-columns: 1fr; }
+      .scan { justify-content: center; }
       .me .name { display: none; }
       .signin .art { padding: 32px 24px; }
       .signin .art .preview { display: none; }
@@ -294,6 +307,101 @@
         </div>
       );
     }
+
+    // ----- receipts -----
+    // Photos are shrunk in the browser (faster to read and to upload), then read with
+    // Tesseract, a free text reader that runs in the browser: the photo is not sent anywhere to be read.
+    function shrinkImage(file, max = 1600) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => {
+          const scale = Math.min(1, max / Math.max(img.width, img.height));
+          const c = document.createElement("canvas");
+          c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+          c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+          URL.revokeObjectURL(img.src);
+          c.toBlob(b => b ? resolve(b) : reject(new Error("Could not read that photo")), "image/jpeg", 0.85);
+        };
+        img.onerror = () => reject(new Error("That file is not a photo this browser can open. Try a JPEG or PNG."));
+        img.src = URL.createObjectURL(file);
+      });
+    }
+    let tesseract = null;
+    function loadTesseract() {
+      tesseract = tesseract || new Promise((resolve, reject) => {
+        const el = document.createElement("script");
+        el.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
+        el.onload = () => resolve(window.Tesseract);
+        el.onerror = () => { tesseract = null; reject(new Error("Could not load the receipt reader. Check the internet connection.")); };
+        document.head.appendChild(el);
+      });
+      return tesseract;
+    }
+    // The reader needs letters about 30px tall: screenshots of invoices (small print, ~720px wide)
+    // come out as junk at their own size, so enlarge them, in grey with a little more contrast.
+    async function textFromImage(blob) {
+      const T = await loadTesseract();
+      const img = await createImageBitmap(blob);
+      const scale = Math.min(3, Math.max(1, 2200 / img.width));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+      const g = c.getContext("2d");
+      g.imageSmoothingQuality = "high";
+      g.filter = "grayscale(1) contrast(1.4)";
+      g.drawImage(img, 0, 0, c.width, c.height);
+      return (await T.recognize(c, "eng")).data.text;
+    }
+    const parseReceiptText = text =>
+      api("/api/assistant/receipt", { method: "POST", body: JSON.stringify({ text: text.slice(0, 20000) }) });
+
+    // PDFs: most bills sent by email (Uber, Amazon, airlines) already contain text, so read it
+    // directly with PDF.js; a scanned PDF has none, so its first page is read like a photo.
+    let pdfjs = null;
+    function loadPdfJs() {
+      pdfjs = pdfjs || new Promise((resolve, reject) => {
+        const base = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/";
+        const el = document.createElement("script");
+        el.src = base + "pdf.min.js";
+        el.onload = () => { window.pdfjsLib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.js"; resolve(window.pdfjsLib); };
+        el.onerror = () => { pdfjs = null; reject(new Error("Could not load the PDF reader. Check the internet connection.")); };
+        document.head.appendChild(el);
+      });
+      return pdfjs;
+    }
+    async function readPdf(file) {
+      const lib = await loadPdfJs();
+      let doc;
+      try { doc = await lib.getDocument({ data: await file.arrayBuffer() }).promise; }
+      catch { throw new Error("That PDF could not be opened. It may be damaged or password-protected."); }
+      const lines = [];
+      for (let n = 1; n <= Math.min(doc.numPages, 2); n++) {
+        const content = await (await doc.getPage(n)).getTextContent();
+        const rows = new Map();                       // put words that share a height back on one line
+        for (const it of content.items) {
+          if (!it.str || !it.str.trim()) continue;
+          const y = Math.round(it.transform[5] / 3);
+          if (!rows.has(y)) rows.set(y, []);
+          rows.get(y).push(it);
+        }
+        [...rows.entries()].sort((a, b) => b[0] - a[0])
+          .forEach(([, items]) => lines.push(items.sort((a, b) => a.transform[4] - b.transform[4]).map(i => i.str).join("  ")));
+      }
+      const page = await doc.getPage(1);               // first page as a picture: the preview, and for scanned PDFs
+      const viewport = page.getViewport({ scale: 1 });
+      const scale = Math.min(2.5, 1600 / viewport.width);
+      const c = document.createElement("canvas");
+      const vp = page.getViewport({ scale });
+      c.width = vp.width; c.height = vp.height;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      const picture = await new Promise(r => c.toBlob(r, "image/jpeg", 0.85));
+      return { text: lines.join("\n"), picture };
+    }
+    const ReceiptIcon = <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2z" /><path d="M9 8h6M9 12h6M9 16h3" /></svg>;
+    const CameraIcon = <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z" /><circle cx="12" cy="13" r="3.5" /></svg>;
 
     const Stat = ({ kind, icon, label, value, extra }) => (
       <div className={`stat ${kind}`}><span className="ico">{icon}</span>
@@ -488,7 +596,7 @@
 
     // Chat assistant in the corner: greets on first sign-in, turns "450 rupees for a taxi"
     // into a draft, fills the form, and offers one Submit button. Nothing is saved until Submit.
-    function Assistant({ me, fail, send, fill }) {
+    function Assistant({ me, fail, send, fill, scan }) {
       const seenKey = `assistant-greeted-${me.id}`;
       const [open, setOpen] = useState(() => !localStorage.getItem(seenKey));
       const [log, setLog] = useState([{ from: "bot",
@@ -498,7 +606,20 @@
       const logRef = React.useRef(null);
       const recognition = React.useRef(null);   // the microphone, while it is on
       const heard = React.useRef("");            // words heard so far
-      const partial = React.useRef({});   // half an expense, waiting for the other half
+      const partial = React.useRef({});
+      const chatFile = React.useRef(null);
+
+      async function scanInChat(file) {
+        if (!file) return;
+        chatFile.current.value = "";
+        say("me", `📎 ${file.name || "Receipt"}`);
+        say("bot", "Reading your receipt… the first one takes a little longer.");
+        const d = await scan(file);
+        if (!d) { say("bot", "I couldn't read that receipt. Try a clearer photo or the PDF, or type it."); return; }
+        partial.current = {};
+        if (d.amount && d.description) say("bot", `Here's what I read.${d.note ? " " + d.note : ""} The receipt will be attached too.`, { ...d, state: "ready" });
+        else { partial.current = d; say("bot", d.message || (d.amount ? "What was it for?" : "How much was it?")); }
+      }   // half an expense, waiting for the other half
 
       useEffect(() => { localStorage.setItem(seenKey, "1"); }, [seenKey]);
       useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [log, open]);
@@ -591,6 +712,8 @@
             </div>
             <form className="bot-input" onSubmit={e => { e.preventDefault(); ask(text); }}>
               <input value={text} onChange={e => setText(e.target.value)} placeholder={listening ? "Listening… press stop when you're done" : "Type or tap the mic…"} autoFocus />
+              <button type="button" className="mic" onClick={() => chatFile.current.click()} aria-label="Scan a receipt photo or PDF" title="Scan a receipt photo or PDF">{CameraIcon}</button>
+              <input ref={chatFile} type="file" accept="image/*,application/pdf,.pdf" hidden onChange={e => scanInChat(e.target.files[0])} />
               {listening
                 ? <button type="button" className="listening" onClick={stopListening} aria-label="Stop" title="Stop">
                     <svg width="14" height="14" viewBox="0 0 14 14"><rect width="14" height="14" rx="3" fill="currentColor" /></svg></button>
@@ -614,6 +737,8 @@
       const [message, setMessage] = useState(null);
       const [busy, setBusy] = useState({}); // expense id -> true while a decision is in flight
       const [filter, setFilter] = useState("all");
+      const [receipt, setReceipt] = useState(null);   // { blob, url, reading, note } for the expense being entered
+      const fileRef = React.useRef(null);
       const [page, setPage] = useState(1);
       const [listRef, pageSize] = useFitRows();
       const fail = err => { if (err.status === 401) setMe(null); else setMessage({ error: err.message }); };
@@ -635,11 +760,61 @@
       async function send(amt, desc) {
         try {
           const created = await api("/api/expenses", { method: "POST", body: JSON.stringify({ amount: amt, description: desc }) });
-          setAmount(""); setDescription("");
-          setMessage({ ok: "Expense submitted." });
+          let note = "Expense submitted.";
+          if (receipt && receipt.blob) {
+            const r = await fetch(`/api/expenses/${created.id}/receipt`, {
+              method: "PUT", credentials: "same-origin", headers: { "Content-Type": receipt.type }, body: receipt.blob });
+            note = r.ok ? "Expense submitted with its receipt." : null;
+            if (!r.ok) {
+              const detail = (await r.json().catch(() => ({}))).detail || r.statusText;
+              setMessage({ error: `Expense submitted, but the receipt didn't upload: ${detail}` });
+            }
+          }
+          setAmount(""); setDescription(""); clearReceipt();
+          if (note) setMessage({ ok: note });
           load();
           return true;
         } catch (err) { fail(err); return false; }
+      }
+
+      function clearReceipt() {
+        setReceipt(r => { if (r && r.url) URL.revokeObjectURL(r.url); return null; });
+        if (fileRef.current) fileRef.current.value = "";
+      }
+
+      // Scan a receipt photo: fill the form and keep the photo to attach on Submit.
+      async function scanReceipt(file) {
+        if (!file) return null;
+        clearReceipt();
+        try {
+          const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+          let blob, type, url, text;
+          if (isPdf) {
+            if (file.size > 5 * 1024 * 1024) throw new Error("Receipts must be 5 MB or smaller.");
+            setReceipt({ reading: true });
+            const pdf = await readPdf(file);
+            blob = file; type = "application/pdf"; url = URL.createObjectURL(pdf.picture);
+            setReceipt({ blob, type, url, reading: true });
+            const letters = (pdf.text.match(/[A-Za-z]/g) || []).length;
+            text = letters >= 20 ? pdf.text : await textFromImage(pdf.picture);   // scanned PDF: read the picture
+          } else {
+            blob = await shrinkImage(file); type = "image/jpeg"; url = URL.createObjectURL(blob);
+            setReceipt({ blob, type, url, reading: true });
+            // Read the original (sharper); the smaller copy is only for uploading.
+            text = await textFromImage(file).catch(() => textFromImage(blob));
+          }
+          const d = await parseReceiptText(text);
+          if (d.amount) setAmount(d.amount);
+          if (d.description) setDescription(d.description);
+          setReceipt({ blob, type, url, reading: false, note: `This ${isPdf ? "PDF" : "photo"} is attached when you submit` });
+          setMessage(d.message ? { error: d.message }
+            : { ok: `Read the receipt.${d.note ? " " + d.note : ""} Check the amount and description, then Submit.` });
+          return d;
+        } catch (err) {
+          clearReceipt();
+          setMessage({ error: err.message });
+          return null;
+        }
       }
 
       function submit(e) { e.preventDefault(); send(amount, description); }
@@ -704,8 +879,18 @@
                     <label className="field"><span>Description</span>
                       <input value={description} onChange={e => setDescription(e.target.value)} maxLength={200} placeholder="What was it for?" required />
                     </label>
-                    <button className="primary" type="submit">Submit</button>
+                    {!receipt ? (
+                      <button type="button" className="scan" onClick={() => fileRef.current.click()}>{CameraIcon}Scan receipt</button>
+                    ) : (
+                      <div className="receipt-pill" title={receipt.note || ""}>
+                        {receipt.reading || !receipt.url ? <i className="spinner" /> : <img src={receipt.url} alt="Receipt" />}
+                        <span>{receipt.reading ? "Reading…" : receipt.type === "application/pdf" ? "PDF receipt" : "Receipt"}</span>
+                        {!receipt.reading && <button type="button" onClick={clearReceipt} aria-label="Remove receipt" title="Remove receipt">×</button>}
+                      </div>
+                    )}
+                    <button className="primary" type="submit" disabled={receipt && receipt.reading}>Submit</button>
                   </div>
+                  <input ref={fileRef} type="file" accept="image/*,application/pdf,.pdf" hidden onChange={e => scanReceipt(e.target.files[0])} />
                 </form>
 
                 {message && <div className={`msg ${message.error ? "error" : "ok"}`}>{message.error || message.ok}</div>}
@@ -732,6 +917,7 @@
                           <tr key={x.id}>
                             {me.role === "manager" && <td className="c-by"><span className="person"><span className="avatar">{initials(x.submitter_name)}</span>{x.submitter_name}</span></td>}
                             <td className="desc c-desc" title={x.description}>
+                              {x.has_receipt && <a className="rcpt" href={`/api/expenses/${x.id}/receipt`} target="_blank" rel="noopener" title="View receipt" aria-label="View receipt">{ReceiptIcon}</a>}
                               {x.description}<small>{shortDate(x.created_at)}</small></td>
                             <td className="status c-status"><span className={`badge ${x.status}`}>{x.status}</span>{x.decided_by_name && <small>by {x.decided_by_name}</small>}</td>
                             <td className="amt c-amt">{inr(x.amount)}</td>
@@ -755,7 +941,7 @@
               </>;
             })()}
           </main>
-          {me.role !== "admin" && <Assistant me={me} fail={fail} send={send}
+          {me.role !== "admin" && <Assistant me={me} fail={fail} send={send} scan={scanReceipt}
             fill={d => { if (d.amount) setAmount(d.amount); if (d.description) setDescription(d.description); }} />}
         </div>
       );
