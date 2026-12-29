@@ -1,6 +1,5 @@
 """Five tests, one per rule. Run with:  .venv/bin/pytest -v"""
 
-import json
 import socket
 import sqlite3
 import sys
@@ -16,12 +15,14 @@ from fastapi.testclient import TestClient
 
 BACKEND = Path(__file__).resolve().parent.parent / "backend"
 sys.path.insert(0, str(BACKEND))
-from app import create_app  # noqa: E402
+import app as app_module  # noqa: E402
+from app import create_app, create_user  # noqa: E402
 
-# Test accounts, written to a temporary seed file for each test:
-# Alice, Bob (staff); Maria, Mike (managers).
-USERS = [(1, "Alice", "staff"), (2, "Bob", "staff"), (3, "Maria", "manager"), (4, "Mike", "manager")]
-PASSWORDS = {name: f"test-password-{name.lower()}" for _, name, _ in USERS}
+# Test accounts, created fresh for each test (in this order, so the ids are known):
+# Alice, Bob (staff); Maria, Mike (managers); Ada (admin).
+USERS = [("Alice", "staff"), ("Bob", "staff"), ("Maria", "manager"), ("Mike", "manager"), ("Ada", "admin")]
+PASSWORDS = {name: f"test-password-{name.lower()}" for name, _ in USERS}
+EMAILS = {name: f"{name.lower()}@example.com" for name, _ in USERS}
 MARIA_ID, MIKE_ID = 3, 4
 
 
@@ -31,10 +32,12 @@ def db_path(tmp_path):
 
 
 @pytest.fixture
-def app(db_path, tmp_path):
-    seed = tmp_path / "seed_users.json"
-    seed.write_text(json.dumps([{"id": i, "name": n, "role": r, "password": PASSWORDS[n]} for i, n, r in USERS]))
-    return create_app(db_path, seed)
+def app(db_path):
+    application = create_app(db_path)
+    with sqlite3.connect(db_path) as conn:
+        for name, role in USERS:
+            create_user(conn, name, EMAILS[name], role, PASSWORDS[name])
+    return application
 
 
 @pytest.fixture
@@ -42,7 +45,7 @@ def signed_in(app):
     """signed_in("Maria") -> a client holding Maria's session cookie."""
     def make(name):
         c = TestClient(app)
-        r = c.post("/api/login", json={"name": name, "password": PASSWORDS[name]})
+        r = c.post("/api/login", json={"email": EMAILS[name], "password": PASSWORDS[name]})
         assert r.status_code == 200, r.text
         return c
     return make
@@ -55,7 +58,7 @@ def submit(client, amount="42.50", description="Taxi to client"):
 
 
 # 1. Staff enter an expense, a manager approves or rejects it.
-def test_staff_submits_and_manager_decides(signed_in):
+def test_staff_submits_and_manager_decides(signed_in, app, monkeypatch):
     alice, bob, maria, mike = (signed_in(n) for n in ("Alice", "Bob", "Maria", "Mike"))
     e1 = submit(alice, "42.50")
     e2 = submit(bob, "15.00", "Lunch")
@@ -71,6 +74,34 @@ def test_staff_submits_and_manager_decides(signed_in):
     # Staff cannot decide anything, not even someone else's expense.
     e3 = submit(bob)
     assert alice.post(f"/api/expenses/{e3['id']}/approve").status_code == 403
+
+    # Only an admin adds people, by email; the person gets an invite and picks a password.
+    outbox = []
+    monkeypatch.setattr(app_module, "send_email", lambda to, subject, body: outbox.append((to, body)) or True)
+    ada = signed_in("Ada")
+    new = {"name": "Priya", "email": "Priya@Example.com", "role": "staff"}
+    assert alice.post("/api/users", json=new).status_code == 403
+    assert maria.post("/api/users", json=new).status_code == 403
+    r = ada.post("/api/users", json=new)
+    assert r.status_code == 201 and r.json()["email_sent"] and "invite_link" not in r.json()
+    assert ada.post("/api/users", json=new).status_code == 409                          # email taken
+    assert ada.post("/api/users", json={**new, "email": "not-an-email"}).status_code == 422
+    to, body = outbox[0]
+    assert to == "priya@example.com"
+    token = body.split("#invite=")[1].split()[0]
+
+    priya = TestClient(app)
+    assert priya.post("/api/login", json={"email": to, "password": "anything-at-all"}).status_code == 401  # not yet
+    # A guessed token is refused even while Priya's real invite is still open.
+    assert priya.post("/api/invites/accept", json={"token": "made-up", "password": "hijack-pw-1"}).status_code == 400
+    assert priya.post("/api/invites/accept", json={"token": token, "password": "priya-own-pw"}).status_code == 200
+    assert priya.post("/api/invites/accept", json={"token": token, "password": "again-pw-1"}).status_code == 400  # one use
+    assert priya.post("/api/login", json={"email": to, "password": "priya-own-pw"}).status_code == 200
+    submit(priya)                                                                         # Priya can submit
+
+    # Admins do not submit or review expenses.
+    assert ada.post(f"/api/expenses/{e3['id']}/approve").status_code == 403
+    assert ada.post("/api/expenses", json={"amount": 5, "description": "x"}).status_code == 403
 
 
 # 2. Nobody approves their own expense, and nobody can pretend to be someone
@@ -89,11 +120,11 @@ def test_manager_cannot_approve_own_expense_via_raw_http(app, db_path):
         base = f"http://127.0.0.1:{port}"
 
         # A wrong password gets no session.
-        r = httpx.post(f"{base}/api/login", json={"name": "Maria", "password": "guess"})
+        r = httpx.post(f"{base}/api/login", json={"email": EMAILS["Maria"], "password": "guess"})
         assert r.status_code == 401 and "session" not in r.cookies
 
         maria = httpx.Client(base_url=base)
-        assert maria.post("/api/login", json={"name": "Maria", "password": PASSWORDS["Maria"]}).status_code == 200
+        assert maria.post("/api/login", json={"email": EMAILS["Maria"], "password": PASSWORDS["Maria"]}).status_code == 200
         mine = maria.post("/api/expenses", json={"amount": 900, "description": "Hotel"}).json()
 
         for action in ("approve", "reject"):
@@ -113,7 +144,7 @@ def test_manager_cannot_approve_own_expense_via_raw_http(app, db_path):
         assert httpx.get(f"{base}/api/expenses", cookies={"session": old_token}).status_code == 401
 
         mike = httpx.Client(base_url=base)
-        mike.post("/api/login", json={"name": "Mike", "password": PASSWORDS["Mike"]})
+        mike.post("/api/login", json={"email": EMAILS["Mike"], "password": PASSWORDS["Mike"]})
         listed = mike.get("/api/expenses").json()
         assert [x["status"] for x in listed if x["id"] == mine["id"]] == ["pending"]
         assert mike.post(f"/api/expenses/{mine['id']}/approve").status_code == 200  # another manager may
@@ -159,6 +190,7 @@ def test_invalid_entries_refused(app, signed_in):
     bad = [
         {"amount": -500, "description": "Refund to myself"},
         {"amount": 0, "description": "Nothing"},
+        {"amount": "0.99", "description": "Below the ₹1 minimum"},
         {"amount": "12.345", "description": "Fractions of a cent"},
         {"amount": 1_000_000, "description": "Typo, too big"},
         {"amount": "NaN", "description": "Not a number"},

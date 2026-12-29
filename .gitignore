@@ -9,6 +9,3 @@ __pycache__/
 # Editor / tool settings
 .claude/
 .DS_Store
-
-# Real demo passwords stay on this machine; the repo has seed_users.example.json
-backend/seed_users.json
