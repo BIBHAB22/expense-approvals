@@ -149,6 +149,15 @@ CREATE TABLE IF NOT EXISTS receipts (
 );
 
 CREATE INDEX IF NOT EXISTS expenses_submitter ON expenses (submitter_id);
+
+-- Row level security on, with no policies: hosts such as Supabase also publish every
+-- table through a public web API, and this shuts that door (password hashes and
+-- sessions live here). The app signs in as the tables' owner, which RLS doesn't limit.
+ALTER TABLE users    ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invites  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE expenses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE receipts ENABLE ROW LEVEL SECURITY;
 """
 
 RECEIPT_MAX_BYTES = 5 * 1024 * 1024
