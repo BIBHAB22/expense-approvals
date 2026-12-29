@@ -1,10 +1,12 @@
 # Expense approvals
 
-FastAPI + SQLite backend, a one-file React page, five pytest tests.
+FastAPI backend on PostgreSQL (or a local SQLite file), a one-file React page, pytest tests.
 
 ```
 backend/app.py           API, schema, sign-in, rules
+backend/db.py            database layer: PostgreSQL when DATABASE_URL is set, else SQLite
 backend/manage_users.py  terminal tool: create the first admin, reset passwords, set emails
+backend/copy_to_postgres.py  one-time copy of expenses.db into PostgreSQL
 frontend/index.html   React page (served at /)
 tests/test_rules.py   five tests
 NOTES.md              what the AI wrote, one mistake, how it was found
@@ -13,7 +15,7 @@ NOTES.md              what the AI wrote, one mistake, how it was found
 ## Run
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install fastapi uvicorn httpx pytest
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 Create your admin account (once). It asks for a password at a hidden prompt:
@@ -27,6 +29,28 @@ Create your admin account (once). It asks for a password at a hidden prompt:
 ```
 
 Open http://127.0.0.1:8765. The page loads React from unpkg.com, so it needs internet access.
+
+## Database
+
+Without settings, the data is kept in a local SQLite file, `expenses.db`. To keep it
+in PostgreSQL instead, for example a free [Supabase](https://supabase.com) project:
+
+1. In Supabase, create a project, click **Connect** and copy the **Session pooler**
+   connection string. Put your database password in place of `[YOUR-PASSWORD]`.
+2. Copy `.env.example` to `.env` and set `DATABASE_URL` to that string. `.env` is in
+   `.gitignore`: never commit it, it holds the database password.
+3. To bring over the accounts and expenses you already have (once):
+
+   ```bash
+   .venv/bin/python backend/copy_to_postgres.py
+   ```
+
+4. Start the server as usual. It reads `.env` and prints `[db] Using PostgreSQL at ...`.
+   The tables are created by the app the first time it starts.
+
+On a host such as Render, set `DATABASE_URL` in the host's environment settings instead
+of a `.env` file. Supabase's free plan pauses a project after a week without use;
+resume it from the Supabase dashboard (the data is kept).
 
 ## Accounts
 
@@ -103,6 +127,13 @@ needs internet and takes a little longer. Clear printed receipts work best.
 
 ```bash
 .venv/bin/pytest -v
+```
+
+The tests use a new SQLite file each. To run the same tests on PostgreSQL, point
+`TEST_DATABASE_URL` at an empty throwaway database (every table in it is dropped):
+
+```bash
+TEST_DATABASE_URL=postgresql://localhost/expenses_test .venv/bin/pytest -v
 ```
 
 ## API

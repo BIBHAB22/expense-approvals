@@ -6,6 +6,9 @@ __pycache__/
 # Local database (holds password hashes and sessions)
 *.db
 
+# Secrets: database URL, SMTP password
+.env
+
 # Editor / tool settings
 .claude/
 .DS_Store

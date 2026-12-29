@@ -1,6 +1,6 @@
 """Receipt scanning: finding the total in receipt text, and who may attach and see the photo or PDF."""
 
-import sqlite3
+from contextlib import closing
 import sys
 from pathlib import Path
 
@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 from app import create_app, create_user  # noqa: E402
+from db import connect  # noqa: E402
 from assistant import parse_receipt  # noqa: E402
 
 CAFE = """CAFE COFFEE DAY
@@ -81,11 +82,11 @@ Total 10.610 1.195 1.195 0.000"""
 
 
 @pytest.fixture
-def clients(tmp_path):
-    db = str(tmp_path / "t.db")
+def clients(db_target):
+    db = db_target
     app = create_app(db)
     people = {"alice": "staff", "bob": "staff", "maria": "manager", "ada": "admin"}
-    with sqlite3.connect(db) as conn:
+    with closing(connect(db)) as conn:
         for name, role in people.items():
             create_user(conn, name.title(), f"{name}@example.com", role, f"test-password-{name}")
     out = {}

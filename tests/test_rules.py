@@ -1,10 +1,10 @@
 """Five tests, one per rule. Run with:  .venv/bin/pytest -v"""
 
 import socket
-import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -17,6 +17,7 @@ BACKEND = Path(__file__).resolve().parent.parent / "backend"
 sys.path.insert(0, str(BACKEND))
 import app as app_module  # noqa: E402
 from app import create_app, create_user  # noqa: E402
+from db import IntegrityError, connect  # noqa: E402
 
 # Test accounts, created fresh for each test (in this order, so the ids are known):
 # Alice, Bob (staff); Maria, Mike (managers); Ada (admin).
@@ -27,14 +28,14 @@ MARIA_ID, MIKE_ID = 3, 4
 
 
 @pytest.fixture
-def db_path(tmp_path):
-    return str(tmp_path / "test.db")
+def db_path(db_target):
+    return db_target   # a new SQLite file, or a clean PostgreSQL database (see conftest.py)
 
 
 @pytest.fixture
 def app(db_path):
     application = create_app(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with closing(connect(db_path)) as conn:
         for name, role in USERS:
             create_user(conn, name, EMAILS[name], role, PASSWORDS[name])
     return application
@@ -150,7 +151,7 @@ def test_manager_cannot_approve_own_expense_via_raw_http(app, db_path):
         assert mike.post(f"/api/expenses/{mine['id']}/approve").status_code == 200  # another manager may
 
         # A session past its expiry time is refused.
-        with sqlite3.connect(db_path) as conn:
+        with closing(connect(db_path)) as conn, conn:
             conn.execute("UPDATE sessions SET expires_at = '2000-01-01T00:00:00+00:00'")
         assert mike.get("/api/expenses").status_code == 401
     finally:
@@ -158,7 +159,7 @@ def test_manager_cannot_approve_own_expense_via_raw_http(app, db_path):
         thread.join(timeout=5)
 
     # And even code that skips the API entirely is stopped by the database.
-    with sqlite3.connect(db_path) as conn, pytest.raises(sqlite3.IntegrityError):
+    with closing(connect(db_path)) as conn, pytest.raises(IntegrityError):
         conn.execute("UPDATE expenses SET decided_by = submitter_id WHERE id = ?", (mine["id"],))
 
 

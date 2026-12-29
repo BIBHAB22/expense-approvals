@@ -6,6 +6,9 @@ Run from the project folder (the same folder you start the server from):
     .venv/bin/python backend/manage_users.py reset-password someone@company.com
     .venv/bin/python backend/manage_users.py set-email "Your Name" you@company.com
 
+With DATABASE_URL set (in the environment or in .env) it works on the PostgreSQL
+database; otherwise on the local SQLite file.
+
 Passwords are typed at a hidden prompt and only their hash is stored.
 After the first admin exists, add everyone else from the People screen in the app;
 they get an emailed invite and choose their own password.
@@ -13,12 +16,12 @@ they get an emailed invite and choose their own password.
 
 import argparse
 import getpass
-import os
-import sqlite3
 import sys
 from contextlib import closing
 
-from app import MIN_PASSWORD, create_user, hash_password, init_db, normalize_email
+import db as dbmod
+from app import MIN_PASSWORD, create_user, hash_password, init_db, load_env, normalize_email
+from db import IntegrityError
 
 
 def ask_password() -> str:
@@ -45,9 +48,11 @@ def main() -> int:
     p.add_argument("email")
     args = parser.parse_args()
 
-    db_path = os.environ.get("EXPENSES_DB", "expenses.db")
-    init_db(db_path)
-    with closing(sqlite3.connect(db_path)) as conn:
+    load_env()
+    target = dbmod.default_target()
+    init_db(target)
+    print(f"Using {dbmod.describe(target)}.")
+    with closing(dbmod.connect(target)) as conn:
         try:
             email = normalize_email(args.email)
         except ValueError as e:
@@ -59,7 +64,7 @@ def main() -> int:
             password = ask_password()
             try:
                 create_user(conn, name, email, "admin", password)
-            except sqlite3.IntegrityError:
+            except IntegrityError:
                 print(f"There is already an account for {email}.")
                 return 1
             print(f"Admin {name} created. Sign in at http://127.0.0.1:8765 with {email}.")
@@ -71,10 +76,10 @@ def main() -> int:
                 return 1
             password = ask_password()
             with conn:
-                conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), row[0]))
+                conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), row["id"]))
                 # Sign them out everywhere and cancel any open invite.
-                conn.execute("DELETE FROM sessions WHERE user_id = ?", (row[0],))
-                conn.execute("DELETE FROM invites WHERE user_id = ?", (row[0],))
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (row["id"],))
+                conn.execute("DELETE FROM invites WHERE user_id = ?", (row["id"],))
             print(f"Password for {email} changed.")
 
         else:  # set-email
@@ -84,8 +89,8 @@ def main() -> int:
                 return 1
             try:
                 with conn:
-                    conn.execute("UPDATE users SET email = ? WHERE id = ?", (email, rows[0][0]))
-            except sqlite3.IntegrityError:
+                    conn.execute("UPDATE users SET email = ? WHERE id = ?", (email, rows[0]["id"]))
+            except IntegrityError:
                 print(f"{email} is already used by another account.")
                 return 1
             print(f"{args.name} now signs in with {email}.")

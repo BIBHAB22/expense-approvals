@@ -1,6 +1,6 @@
 """The voice assistant: it turns a sentence into a draft and never saves anything itself."""
 
-import sqlite3
+from contextlib import closing
 import sys
 from pathlib import Path
 
@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 from app import create_app, create_user  # noqa: E402
+from db import connect  # noqa: E402
 from assistant import parse_expense  # noqa: E402
 
 
@@ -37,10 +38,10 @@ def test_asks_again_when_unsure():
     assert parse_expense("spent 0.5 rupees on a stamp")["message"]        # below ₹1, warned
 
 
-def test_endpoint_only_drafts(tmp_path):
-    db = str(tmp_path / "t.db")
+def test_endpoint_only_drafts(db_target):
+    db = db_target
     app = create_app(db)
-    with sqlite3.connect(db) as conn:
+    with closing(connect(db)) as conn:
         create_user(conn, "Alice", "alice@example.com", "staff", "test-password-alice")
         create_user(conn, "Ada", "ada@example.com", "admin", "test-password-ada")
     c = TestClient(app)
