@@ -69,6 +69,21 @@ the one the admin uses, so the invite links point to the right place.
 Without these settings nothing is emailed: the People screen shows the invite link for the
 admin to send by hand, and the server window prints it too.
 
+## Voice assistant
+
+Click the 💬 button in the bottom-right corner. It opens by itself on someone's first
+sign-in and says hi. Speak (🎤) or type something like "I spent 450 rupees on a taxi to
+the airport". The assistant shows the expense with one Submit button and fills in the form
+too. It never saves an expense by itself.
+
+It understands digits, number words ("four hundred and fifty"), "₹", "rs", "rupees",
+"2.5k" and "1 lakh". If it hears two amounts, or none, it asks you to say it again.
+It uses no AI service and needs no key (`backend/assistant.py`).
+
+The microphone works in Chrome, Edge and Safari, on `localhost` or an `https://` address.
+Browsers block it on a plain `http://` network address such as `http://10.0.0.5:8765`.
+There, type the sentence instead, or share the app through an HTTPS tunnel.
+
 ## Test
 
 ```bash
@@ -88,6 +103,7 @@ admin to send by hand, and the server window prints it too.
 | GET | `/api/expenses` | managers see all, staff see their own |
 | POST | `/api/expenses` `{"amount": "42.50", "description": "Taxi"}` | staff and managers |
 | POST | `/api/expenses/{id}/approve` or `/reject` | managers, not on their own expense |
+| POST | `/api/assistant/parse` `{"text": "450 rupees for a taxi"}` | staff and managers: returns a draft amount and description, saves nothing |
 
 Errors: 401 not signed in or wrong password, 403 not allowed (wrong role, or own expense), 404 missing, 409 already decided or email taken, 422 bad input.
 

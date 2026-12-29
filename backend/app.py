@@ -34,6 +34,8 @@ from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from assistant import parse_expense
+
 HERE = Path(__file__).resolve().parent
 FRONTEND = HERE.parent / "frontend" / "index.html"
 
@@ -221,6 +223,11 @@ class ExpenseIn(BaseModel):
     description: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
     ]
+
+
+class AssistantIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
 # ---------- app ----------
@@ -426,6 +433,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
             )
         row = db.execute(SELECT_EXPENSE + " WHERE e.id = ?", (cur.lastrowid,)).fetchone()
         return expense_out(row)
+
+    @app.post("/api/assistant/parse")
+    def assistant_parse(body: AssistantIn, user=Depends(current_user)):
+        # Only reads the sentence and returns a draft; nothing is saved until the person submits.
+        no_admin(user)
+        return parse_expense(body.text)
 
     def decide(expense_id: int, new_status: str, user, db: sqlite3.Connection) -> dict:
         if user["role"] != "manager":
