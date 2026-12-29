@@ -3,23 +3,12 @@
 FastAPI + SQLite backend, a one-file React page, five pytest tests.
 
 ```
-backend/app.py        API, schema, sign-in, rules
-backend/seed_users.example.json  demo accounts (copy to seed_users.json and set passwords)
+backend/app.py           API, schema, sign-in, rules
+backend/manage_users.py  terminal tool: create the first admin, reset passwords, set emails
 frontend/index.html   React page (served at /)
 tests/test_rules.py   five tests
 NOTES.md              what the AI wrote, one mistake, how it was found
 ```
-
-Demo accounts: Alice, Bob (staff); Maria, Mike (managers). Before the first start, set
-their passwords:
-
-```bash
-cp backend/seed_users.example.json backend/seed_users.json
-```
-
-Then edit `backend/seed_users.json` and replace each `change-me`. On first start the
-passwords are hashed into the database; the plain file is never committed (it is in
-`.gitignore`). To change them later, edit the file and delete `expenses.db`.
 
 ## Run
 
@@ -27,11 +16,58 @@ passwords are hashed into the database; the plain file is never committed (it is
 python3 -m venv .venv && .venv/bin/pip install fastapi uvicorn httpx pytest
 ```
 
+Create your admin account (once). It asks for a password at a hidden prompt:
+
+```bash
+.venv/bin/python backend/manage_users.py create-admin you@company.com Your Name
+```
+
 ```bash
 .venv/bin/uvicorn --app-dir backend app:app --port 8765
 ```
 
 Open http://127.0.0.1:8765. The page loads React from unpkg.com, so it needs internet access.
+
+## Accounts
+
+There is no public sign-up. Everyone signs in with their **email** and password.
+
+1. Sign in as the admin. On the People screen, enter a person's name, email and role
+   (staff, manager or admin) and click **Send invite**.
+2. They get an email with a link. The link works once, for 3 days. They open it, choose
+   their own password and are signed in. The admin never sees their password.
+3. The People list shows each person as *Invite sent* until they do this, then *Active*.
+
+Admins only manage accounts; they do not submit or approve expenses.
+
+If anyone forgets a password, the person running the server can set a new one (this also
+signs them out everywhere):
+
+```bash
+.venv/bin/python backend/manage_users.py reset-password their@email.com
+```
+
+Accounts made before emails were added can be given one with
+`backend/manage_users.py set-email "Their Name" their@email.com`.
+
+Run these commands from the project folder, the same one you start the server from.
+
+## Sending email
+
+Invites go out through an SMTP mail server, set with environment variables when you
+start the app. For example, with a Gmail account (use a Google *app password*, not your
+normal password):
+
+```bash
+SMTP_HOST=smtp.gmail.com SMTP_PORT=587 SMTP_USER=you@gmail.com SMTP_PASSWORD='your-app-password' MAIL_FROM=you@gmail.com .venv/bin/uvicorn --app-dir backend app:app --port 8765
+```
+
+Port 587 uses STARTTLS and port 465 uses SSL. Set `APP_URL` (for example
+`https://expenses.yourcompany.com`) if people reach the app at a different address than
+the one the admin uses, so the invite links point to the right place.
+
+Without these settings nothing is emailed: the People screen shows the invite link for the
+admin to send by hand, and the server window prints it too.
 
 ## Test
 
@@ -43,14 +79,17 @@ Open http://127.0.0.1:8765. The page loads React from unpkg.com, so it needs int
 
 | Method | Path | Who |
 |---|---|---|
-| POST | `/api/login` `{"name": "Maria", "password": "..."}` | anyone; sets the session cookie |
+| POST | `/api/login` `{"email": "maria@company.com", "password": "..."}` | anyone; sets the session cookie |
+| POST | `/api/invites/accept` `{"token": "...", "password": "..."}` | invited person; sets their password and signs them in |
 | POST | `/api/logout` | ends the session on the server |
 | GET | `/api/me` | the signed-in user |
+| GET | `/api/users` | admins: list accounts and whether their invite is pending |
+| POST | `/api/users` `{"name": "Priya", "email": "priya@company.com", "role": "staff"}` | admins: add an account and send the invite |
 | GET | `/api/expenses` | managers see all, staff see their own |
-| POST | `/api/expenses` `{"amount": "42.50", "description": "Taxi"}` | anyone signed in |
+| POST | `/api/expenses` `{"amount": "42.50", "description": "Taxi"}` | staff and managers |
 | POST | `/api/expenses/{id}/approve` or `/reject` | managers, not on their own expense |
 
-Errors: 401 not signed in or wrong password, 403 not allowed (staff, or own expense), 404 missing, 409 already decided, 422 bad input.
+Errors: 401 not signed in or wrong password, 403 not allowed (wrong role, or own expense), 404 missing, 409 already decided or email taken, 422 bad input.
 
 ## Sign-in
 

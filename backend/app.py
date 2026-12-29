@@ -1,6 +1,15 @@
 """Expense approval API: FastAPI + SQLite.
 
-Identity: users sign in with a name and password. The server checks the
+Accounts: there is no public sign-up. The first admin is created from the
+terminal (backend/manage_users.py). Admins then add people by name and email;
+each person gets an emailed invite link and chooses their own password.
+Admins manage accounts only; they do not submit or approve expenses.
+
+Email: set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and MAIL_FROM to send
+invites. Without them, the invite link is printed in the server window and
+shown to the admin, to pass on by hand.
+
+Identity: users sign in with their email and password. The server checks the
 password against a salted scrypt hash, creates a random session token, keeps
 only its SHA-256 hash in the database, and gives the browser the token in an
 HttpOnly, SameSite=Strict cookie. Every request finds its user from that
@@ -9,34 +18,43 @@ cookie, so the caller cannot simply say who they are.
 
 import hashlib
 import hmac
-import json
 import os
+import re
+import smtplib
 import secrets
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 HERE = Path(__file__).resolve().parent
 FRONTEND = HERE.parent / "frontend" / "index.html"
-SEED_FILE = HERE / "seed_users.json"
 
 SESSION_COOKIE = "session"
 SESSION_HOURS = 8
+INVITE_HOURS = 72
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
+ROLES = ("staff", "manager", "admin")
+MIN_PASSWORD = 8
+
+USERS_TABLE = """
+CREATE TABLE IF NOT EXISTS {name} (
     id             INTEGER PRIMARY KEY,
-    name           TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    role           TEXT NOT NULL CHECK (role IN ('staff', 'manager')),
+    name           TEXT NOT NULL,
+    email          TEXT UNIQUE COLLATE NOCASE,   -- what people sign in with
+    role           TEXT NOT NULL CHECK (role IN ('staff', 'manager', 'admin')),
     password_hash  TEXT NOT NULL
 );
+"""
+
+SCHEMA = USERS_TABLE.format(name="users") + """
 
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash  TEXT PRIMARY KEY,          -- SHA-256 of the cookie value; the token itself is never stored
@@ -44,10 +62,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS invites (
+    token_hash  TEXT PRIMARY KEY,          -- SHA-256 of the emailed token; the token itself is never stored
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    expires_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS expenses (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     submitter_id  INTEGER NOT NULL REFERENCES users(id),
-    -- Money is stored as whole cents so there is no float rounding.
+    -- Money (INR) is stored in whole paise (1/100 rupee) so there is no float rounding.
     amount_cents  INTEGER NOT NULL CHECK (amount_cents > 0 AND amount_cents <= 10000000),
     description   TEXT    NOT NULL CHECK (length(trim(description)) > 0),
     status        TEXT    NOT NULL DEFAULT 'pending'
@@ -76,7 +100,7 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(candidate.split("$")[2], digest_hex)
 
 
-# Checked when the name is unknown, so a wrong name takes as long as a wrong password.
+# Checked when the email is unknown, so a wrong email takes as long as a wrong password.
 _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
 
 
@@ -84,38 +108,115 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def init_db(db_path: str, seed_path: Path) -> None:
-    if not seed_path.exists():
-        raise SystemExit(
-            f"{seed_path} not found. Copy backend/seed_users.example.json to "
-            "backend/seed_users.json and set a password for each user."
-        )
-    seed = json.loads(seed_path.read_text())
-    with closing(sqlite3.connect(db_path)) as conn, conn:
+def init_db(db_path: str) -> None:
+    with closing(sqlite3.connect(db_path)) as conn:
         conn.executescript(SCHEMA)
-        for u in seed:
-            exists = conn.execute("SELECT 1 FROM users WHERE id = ?", (u["id"],)).fetchone()
-            if not exists:
-                conn.execute(
-                    "INSERT INTO users (id, name, role, password_hash) VALUES (?, ?, ?, ?)",
-                    (u["id"], u["name"], u["role"], hash_password(u["password"])),
-                )
+        # Older databases (no email column, or no admin role): rebuild the users
+        # table, keeping every row and id, so every expense link survives.
+        users_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+        ).fetchone()[0]
+        if "email" not in users_sql:
+            conn.executescript(
+                "PRAGMA foreign_keys = OFF; BEGIN;"
+                + USERS_TABLE.format(name="users_new")
+                + "INSERT INTO users_new (id, name, role, password_hash)"
+                  " SELECT id, name, role, password_hash FROM users;"
+                  "DROP TABLE users; ALTER TABLE users_new RENAME TO users; COMMIT;"
+            )
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def normalize_email(email: str) -> str:
+    email = email.strip().lower()
+    if not EMAIL_RE.match(email) or len(email) > 254:
+        raise ValueError(f"{email!r} is not a valid email address")
+    return email
+
+
+def create_user(conn: sqlite3.Connection, name: str, email: str, role: str,
+                password: str | None = None) -> int:
+    """Add an account. With no password, the account cannot sign in until its
+    invite is accepted. Raises sqlite3.IntegrityError if the email is taken."""
+    name = name.strip()
+    email = normalize_email(email)
+    if not name or role not in ROLES:
+        raise ValueError("Need a name and a valid role")
+    if password is not None and len(password) < MIN_PASSWORD:
+        raise ValueError(f"Password must be at least {MIN_PASSWORD} characters")
+    # No password yet: store the hash of a random secret nobody knows.
+    stored = hash_password(password if password is not None else secrets.token_urlsafe(32))
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)",
+            (name, email, role, stored),
+        )
+    return cur.lastrowid
+
+
+def create_invite(conn: sqlite3.Connection, user_id: int) -> str:
+    """Make a one-time invite token (only its hash is stored). Replaces older ones."""
+    token = secrets.token_urlsafe(32)
+    expires = (datetime.now(timezone.utc) + timedelta(hours=INVITE_HOURS)).isoformat()
+    with conn:
+        conn.execute("DELETE FROM invites WHERE user_id = ?", (user_id,))
+        conn.execute(
+            "INSERT INTO invites (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+            (token_hash(token), user_id, expires),
+        )
+    return token
+
+
+def send_email(to: str, subject: str, body: str) -> bool:
+    """Send through the SMTP server in the environment. False if none is set up."""
+    host = os.environ.get("SMTP_HOST")
+    if not host:
+        return False
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    msg = EmailMessage()
+    msg["From"] = os.environ.get("MAIL_FROM") or os.environ.get("SMTP_USER", "")
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+    smtp_class = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+    with smtp_class(host, port, timeout=20) as smtp:
+        if port != 465:
+            smtp.starttls()
+        if os.environ.get("SMTP_USER"):
+            smtp.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
+        smtp.send_message(msg)
+    return True
 
 
 # ---------- request bodies ----------
 
 class LoginIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    email: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=254)]
     password: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+
+
+class UserIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    email: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=254)]
+    role: Literal["staff", "manager", "admin"]
+
+
+class AcceptInviteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    password: Annotated[str, StringConstraints(min_length=MIN_PASSWORD, max_length=200)]
 
 
 class ExpenseIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    # gt=0 refuses 0 and negatives; le caps typos like 1000000; two decimals max.
+    # At least ₹1 (refuses 0, negatives and paise-only amounts); le caps typos like 1000000; two decimals max.
     amount: Annotated[
-        Decimal, Field(gt=0, le=Decimal("100000"), max_digits=8, decimal_places=2)
+        Decimal, Field(ge=1, le=Decimal("100000"), max_digits=8, decimal_places=2)
     ]
     description: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
@@ -124,12 +225,11 @@ class ExpenseIn(BaseModel):
 
 # ---------- app ----------
 
-def create_app(db_path: str | None = None, seed_path: str | Path | None = None) -> FastAPI:
+def create_app(db_path: str | None = None) -> FastAPI:
     db_path = db_path or os.environ.get("EXPENSES_DB", "expenses.db")
-    seed_path = Path(seed_path or os.environ.get("EXPENSES_SEED", SEED_FILE))
     # Set COOKIE_SECURE=1 when served over HTTPS, so the cookie is never sent in clear text.
     cookie_secure = os.environ.get("COOKIE_SECURE") == "1"
-    init_db(db_path, seed_path)
+    init_db(db_path)
     app = FastAPI(title="Expense approvals")
 
     def get_db():
@@ -149,7 +249,7 @@ def create_app(db_path: str | None = None, seed_path: str | Path | None = None) 
             raise HTTPException(401, "Please sign in")
         now = datetime.now(timezone.utc).isoformat()
         user = db.execute(
-            "SELECT u.id, u.name, u.role FROM sessions s JOIN users u ON u.id = s.user_id"
+            "SELECT u.id, u.name, u.email, u.role FROM sessions s JOIN users u ON u.id = s.user_id"
             " WHERE s.token_hash = ? AND s.expires_at > ?",
             (token_hash(session), now),
         ).fetchone()
@@ -184,13 +284,7 @@ def create_app(db_path: str | None = None, seed_path: str | Path | None = None) 
 
     # ----- sign-in -----
 
-    @app.post("/api/login")
-    def login(body: LoginIn, response: Response, db: sqlite3.Connection = Depends(get_db)):
-        row = db.execute("SELECT * FROM users WHERE name = ?", (body.name,)).fetchone()
-        ok = verify_password(body.password, row["password_hash"] if row else _DUMMY_HASH)
-        if row is None or not ok:
-            raise HTTPException(401, "Wrong name or password")
-
+    def start_session(db: sqlite3.Connection, response: Response, row: sqlite3.Row) -> dict:
         token = secrets.token_urlsafe(32)
         now = datetime.now(timezone.utc)
         with db:
@@ -205,7 +299,31 @@ def create_app(db_path: str | None = None, seed_path: str | Path | None = None) 
             samesite="strict",    # other sites cannot make the browser send it
             secure=cookie_secure,
         )
-        return {"id": row["id"], "name": row["name"], "role": row["role"]}
+        return {"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"]}
+
+    @app.post("/api/login")
+    def login(body: LoginIn, response: Response, db: sqlite3.Connection = Depends(get_db)):
+        row = db.execute("SELECT * FROM users WHERE email = ?", (body.email.lower(),)).fetchone()
+        ok = verify_password(body.password, row["password_hash"] if row else _DUMMY_HASH)
+        if row is None or not ok:
+            raise HTTPException(401, "Wrong email or password")
+        return start_session(db, response, row)
+
+    @app.post("/api/invites/accept")
+    def accept_invite(body: AcceptInviteIn, response: Response, db: sqlite3.Connection = Depends(get_db)):
+        now = datetime.now(timezone.utc).isoformat()
+        invite = db.execute(
+            "SELECT user_id FROM invites WHERE token_hash = ? AND expires_at > ?",
+            (token_hash(body.token), now),
+        ).fetchone()
+        if invite is None:
+            raise HTTPException(400, "This invite link is invalid, used or expired. Ask your admin for a new one.")
+        with db:
+            db.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                       (hash_password(body.password), invite["user_id"]))
+            db.execute("DELETE FROM invites WHERE user_id = ?", (invite["user_id"],))   # one use only
+        row = db.execute("SELECT * FROM users WHERE id = ?", (invite["user_id"],)).fetchone()
+        return start_session(db, response, row)
 
     @app.post("/api/logout")
     def logout(
@@ -223,12 +341,64 @@ def create_app(db_path: str | None = None, seed_path: str | Path | None = None) 
     def me(user=Depends(current_user)):
         return dict(user)
 
+    # ----- accounts (admins only) -----
+
+    def require_admin(user=Depends(current_user)):
+        if user["role"] != "admin":
+            raise HTTPException(403, "Only admins can manage accounts")
+        return user
+
+    def no_admin(user):
+        if user["role"] == "admin":
+            raise HTTPException(403, "Admins manage accounts; they do not submit or review expenses")
+
+    @app.get("/api/users")
+    def list_users(_=Depends(require_admin), db: sqlite3.Connection = Depends(get_db)):
+        rows = db.execute(
+            "SELECT id, name, email, role,"
+            " EXISTS (SELECT 1 FROM invites i WHERE i.user_id = users.id) AS invite_pending"
+            " FROM users ORDER BY name"
+        )
+        return [{**dict(r), "invite_pending": bool(r["invite_pending"])} for r in rows]
+
+    @app.post("/api/users", status_code=201)
+    def add_user(body: UserIn, request: Request, admin=Depends(require_admin),
+                 db: sqlite3.Connection = Depends(get_db)):
+        try:
+            email = normalize_email(body.email)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        try:
+            new_id = create_user(db, body.name, email, body.role)
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, f"There is already an account for {email}")
+
+        token = create_invite(db, new_id)
+        base = os.environ.get("APP_URL") or str(request.base_url).rstrip("/")
+        link = f"{base}/#invite={token}"     # after '#', so the token never reaches server logs
+        body_text = (
+            f"Hi {body.name},\n\n{admin['name']} has added you to Expense Approvals as {body.role}.\n"
+            f"Open this link to choose your password (it works once, for {INVITE_HOURS} hours):\n\n"
+            f"{link}\n\nThen sign in with this email address.\n"
+        )
+        result = {"id": new_id, "name": body.name, "email": email, "role": body.role}
+        try:
+            sent = send_email(email, "You're invited to Expense Approvals", body_text)
+            problem = None if sent else "Email is not set up on this server"
+        except (OSError, smtplib.SMTPException) as e:
+            sent, problem = False, f"Sending the email failed ({e.__class__.__name__})"
+        if sent:
+            return {**result, "email_sent": True}
+        print(f"[invite] {problem}. Invite link for {email}: {link}", flush=True)
+        return {**result, "email_sent": False, "email_problem": problem, "invite_link": link}
+
     # ----- expenses -----
 
     @app.get("/api/expenses")
     def list_expenses(
         user=Depends(current_user), db: sqlite3.Connection = Depends(get_db)
     ):
+        no_admin(user)
         # Managers see everything; staff see only their own.
         if user["role"] == "manager":
             rows = db.execute(SELECT_EXPENSE + " ORDER BY e.id DESC")
@@ -245,6 +415,7 @@ def create_app(db_path: str | None = None, seed_path: str | Path | None = None) 
         user=Depends(current_user),
         db: sqlite3.Connection = Depends(get_db),
     ):
+        no_admin(user)
         cents = int(body.amount * 100)
         now = datetime.now(timezone.utc).isoformat()
         with db:
