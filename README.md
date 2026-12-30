@@ -1,20 +1,24 @@
 # Expense approvals
 
-FastAPI + SQLite backend, a one-file React page, five pytest tests.
+FastAPI backend on PostgreSQL (a free Supabase project works), a one-file React page, pytest tests.
 
 ```
 backend/app.py           API, schema, sign-in, rules
+backend/db.py            PostgreSQL connection (DATABASE_URL)
 backend/manage_users.py  terminal tool: create the first admin, reset passwords, set emails
+supabase/migrations/     PostgreSQL tables: one .sql file per change
 frontend/index.html   React page (served at /)
-tests/test_rules.py   five tests
+tests/                pytest tests (rules, assistant, receipts)
 NOTES.md              what the AI wrote, one mistake, how it was found
 ```
 
 ## Run
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install fastapi uvicorn httpx pytest
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
+
+Set up the database first (see Database below), then:
 
 Create your admin account (once). It asks for a password at a hidden prompt:
 
@@ -27,6 +31,47 @@ Create your admin account (once). It asks for a password at a hidden prompt:
 ```
 
 Open http://127.0.0.1:8765. The page loads React from unpkg.com, so it needs internet access.
+
+## Database
+
+The data lives in PostgreSQL, for example a free [Supabase](https://supabase.com) project.
+
+1. In Supabase, create a project, click **Connect** and copy the **Session pooler**
+   connection string (its host ends in `pooler.supabase.com`). Put your database
+   password in place of `[YOUR-PASSWORD]`. Use a password of letters and numbers only:
+   `@`, `:` or `/` in it break the string.
+2. Make a file named `.env` in the project folder with that string on one line:
+
+   ```
+   DATABASE_URL=postgresql://postgres.<project-ref>:<password>@aws-1-<region>.pooler.supabase.com:5432/postgres
+   ```
+
+   `.env` is in `.gitignore`: never commit it, it holds the database password. Email
+   settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `MAIL_FROM`) can go
+   in it too.
+3. Start the server. It reads `.env`, creates or updates the tables (see Migrations)
+   and prints `[db] Using PostgreSQL at ...`.
+
+On a host such as Render, set `DATABASE_URL` in the host's environment settings instead
+of a `.env` file. Supabase's free plan pauses a project after a week without use;
+resume it from the Supabase dashboard (the data is kept). The tables have row level
+security on with no policies, so Supabase's public web API can't read them; the app
+connects as the database owner and isn't affected.
+
+## Migrations
+
+The PostgreSQL tables are defined by the files in `supabase/migrations/`, one file
+per change, named `<YYYYMMDDHHMMSS>_<what_it_does>.sql`. When the server starts it
+runs, in name order, each file that hasn't run yet, and records it in
+`supabase_migrations.schema_migrations`. Supabase's dashboard (Database → Migrations)
+and the Supabase CLI read the same table, so all three agree on what has run.
+
+To change a table, add a new file; never edit one that has already run:
+
+```sql
+-- supabase/migrations/20270115093000_add_expense_category.sql
+ALTER TABLE expenses ADD COLUMN category TEXT;
+```
 
 ## Accounts
 
@@ -69,11 +114,52 @@ the one the admin uses, so the invite links point to the right place.
 Without these settings nothing is emailed: the People screen shows the invite link for the
 admin to send by hand, and the server window prints it too.
 
+## Voice assistant
+
+Click the 💬 button in the bottom-right corner. It opens by itself on someone's first
+sign-in and says hi. Speak (🎤) or type something like "I spent 450 rupees on a taxi to
+the airport". The assistant shows the expense with one Submit button and fills in the form
+too. It never saves an expense by itself.
+
+It understands digits, number words ("four hundred and fifty"), "₹", "rs", "rupees",
+"2.5k" and "1 lakh". If it hears two amounts, or none, it asks you to say it again.
+It uses no AI service and needs no key (`backend/assistant.py`).
+
+The microphone works in Chrome, Edge and Safari, on `localhost` or an `https://` address.
+Browsers block it on a plain `http://` network address such as `http://10.0.0.5:8765`.
+There, type the sentence instead, or share the app through an HTTPS tunnel.
+
+## Receipt scanning
+
+Click **Scan receipt** in the New expense box (or the camera in the assistant chat) and
+take a photo or choose a photo or PDF. PDF bills that contain text (most emailed bills) are
+read directly with [PDF.js](https://mozilla.github.io/pdf.js/); scanned PDFs and photos are
+read with [Tesseract.js](https://tesseract.projectnaptha.com/). Both are free and run in the
+browser, so no key is needed and the receipt isn't sent anywhere to be read. The assistant then picks the total ("Grand Total", "Net Amount",
+"Total"; not "Sub Total") and the shop name, and fills in the form. Check both, then Submit.
+
+The photo or PDF is attached to the expense: the submitter and managers can open it from the
+receipt icon in the list; other staff and the admin cannot. Photos are shrunk to about
+1600 px before upload. Receipts must be a PDF, JPEG, PNG or WebP of at most 5 MB, and can't be changed
+once the expense is decided. The first scan downloads the reader (about 10 MB), so it
+needs internet and takes a little longer. Clear printed receipts work best.
+
 ## Test
 
 ```bash
 .venv/bin/pytest -v
 ```
+
+The tests need a local PostgreSQL with an empty, throwaway database. Every table in it
+is dropped before each test, so they refuse to run against anything but `localhost`
+(never your Supabase project). Make it once:
+
+```bash
+createdb expenses_test
+```
+
+To use a different local database, set `TEST_DATABASE_URL`, for example
+`TEST_DATABASE_URL=postgresql://localhost:5433/expenses_test .venv/bin/pytest -v`.
 
 ## API
 
@@ -88,6 +174,10 @@ admin to send by hand, and the server window prints it too.
 | GET | `/api/expenses` | managers see all, staff see their own |
 | POST | `/api/expenses` `{"amount": "42.50", "description": "Taxi"}` | staff and managers |
 | POST | `/api/expenses/{id}/approve` or `/reject` | managers, not on their own expense |
+| POST | `/api/assistant/receipt` `{"text": "...receipt text..."}` | staff and managers: finds the total and shop name, saves nothing |
+| PUT | `/api/expenses/{id}/receipt` (body: the photo) | the submitter, while the expense is pending |
+| GET | `/api/expenses/{id}/receipt` | the submitter and managers |
+| POST | `/api/assistant/parse` `{"text": "450 rupees for a taxi"}` | staff and managers: returns a draft amount and description, saves nothing |
 
 Errors: 401 not signed in or wrong password, 403 not allowed (wrong role, or own expense), 404 missing, 409 already decided or email taken, 422 bad input.
 

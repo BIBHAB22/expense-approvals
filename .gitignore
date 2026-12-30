@@ -3,8 +3,11 @@
 __pycache__/
 .pytest_cache/
 
-# Local database (holds password hashes and sessions)
+# Old local database files (hold password hashes): never commit them
 *.db
+
+# Secrets: database URL, SMTP password
+.env
 
 # Editor / tool settings
 .claude/

@@ -1,7 +1,7 @@
 # How this was built
 
 **What the AI wrote.** Claude (an AI coding assistant) wrote all of it: the FastAPI backend
-(`backend/app.py`), the SQLite schema, the one-file React page (`frontend/index.html`) and
+(`backend/app.py`), the database schema, the one-file React page (`frontend/index.html`) and
 the five pytest tests (`tests/test_rules.py`). Each rule is enforced in up to three places.
 The page hides buttons that would break a rule. The API checks role, amount and
 description. The database refuses a non-positive amount or a self-approval even if the
