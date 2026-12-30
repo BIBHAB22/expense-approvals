@@ -30,7 +30,7 @@ def db_target():
         pytest.exit(f"Can't reach the test database {TEST_URL} ({e.__class__.__name__}). "
                     "Start PostgreSQL and run: createdb expenses_test")
     try:
-        conn.execute("DROP TABLE IF EXISTS receipts, expenses, invites, sessions, users CASCADE")
+        conn.execute("DROP TABLE IF EXISTS login_failures, receipts, expenses, invites, sessions, users CASCADE")
         conn.execute("DROP SCHEMA IF EXISTS supabase_migrations CASCADE")   # so the migrations run again
     finally:
         conn.close()

@@ -76,9 +76,10 @@ def main() -> int:
             password = ask_password()
             with conn:
                 conn.execute("UPDATE users SET password_hash = %s WHERE id = %s", (hash_password(password), row["id"]))
-                # Sign them out everywhere and cancel any open invite.
+                # Sign them out everywhere, cancel any open invite, lift a sign-in block.
                 conn.execute("DELETE FROM sessions WHERE user_id = %s", (row["id"],))
                 conn.execute("DELETE FROM invites WHERE user_id = %s", (row["id"],))
+                conn.execute("DELETE FROM login_failures WHERE email = %s", (email,))   # lift any block
             print(f"Password for {email} changed.")
 
         else:  # set-email

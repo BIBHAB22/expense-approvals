@@ -18,6 +18,9 @@ NOTES.md              what the AI wrote, one mistake, how it was found
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
+`requirements.txt` pins exact versions, so a new release of a package can't change the app
+by itself. To upgrade one, change its version, run the tests, then merge.
+
 Set up the database first (see Database below), then:
 
 Create your admin account (once). It asks for a password at a hidden prompt:
@@ -179,7 +182,7 @@ To use a different local database, set `TEST_DATABASE_URL`, for example
 | GET | `/api/expenses/{id}/receipt` | the submitter and managers |
 | POST | `/api/assistant/parse` `{"text": "450 rupees for a taxi"}` | staff and managers: returns a draft amount and description, saves nothing |
 
-Errors: 401 not signed in or wrong password, 403 not allowed (wrong role, or own expense), 404 missing, 409 already decided or email taken, 422 bad input.
+Errors: 401 not signed in or wrong password, 403 not allowed (wrong role, or own expense), 404 missing, 409 already decided or email taken, 422 bad input, 429 too many wrong passwords (try again later).
 
 ## Sign-in
 
@@ -188,7 +191,12 @@ session token; the database keeps only its SHA-256 hash, and the browser gets th
 an `HttpOnly`, `SameSite=Strict` cookie that lasts 8 hours. Sign-out deletes the session on
 the server, so a copied cookie stops working too.
 
+Password guessing is slowed down: after 5 wrong passwords for one email within 15 minutes,
+that email can't sign in for 15 minutes (the page says how long). It works the same for
+emails with no account, so it doesn't reveal who has one. Resetting the password with
+`manage_users.py reset-password` lifts the block at once. The trade-off: someone who knows
+an email can lock that person out for 15 minutes at a time.
+
 Before real use:
 - Serve over HTTPS and start with `COOKIE_SECURE=1`, so the cookie is never sent unencrypted.
-- Add a limit on failed sign-ins (there is none yet).
 - Ideally use the company's single sign-on instead of passwords kept here.
