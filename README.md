@@ -7,6 +7,7 @@ backend/app.py           API, schema, sign-in, rules
 backend/db.py            database layer: PostgreSQL when DATABASE_URL is set, else SQLite
 backend/manage_users.py  terminal tool: create the first admin, reset passwords, set emails
 backend/copy_to_postgres.py  one-time copy of expenses.db into PostgreSQL
+supabase/migrations/     PostgreSQL tables: one .sql file per change
 frontend/index.html   React page (served at /)
 tests/test_rules.py   five tests
 NOTES.md              what the AI wrote, one mistake, how it was found
@@ -46,11 +47,29 @@ in PostgreSQL instead, for example a free [Supabase](https://supabase.com) proje
    ```
 
 4. Start the server as usual. It reads `.env` and prints `[db] Using PostgreSQL at ...`.
-   The tables are created by the app the first time it starts.
+   The tables are created by the app the first time it starts (see Migrations).
 
 On a host such as Render, set `DATABASE_URL` in the host's environment settings instead
 of a `.env` file. Supabase's free plan pauses a project after a week without use;
 resume it from the Supabase dashboard (the data is kept).
+
+## Migrations
+
+The PostgreSQL tables are defined by the files in `supabase/migrations/`, one file
+per change, named `<YYYYMMDDHHMMSS>_<what_it_does>.sql`. When the server starts it
+runs, in name order, each file that hasn't run yet, and records it in
+`supabase_migrations.schema_migrations`. Supabase's dashboard (Database → Migrations)
+and the Supabase CLI read the same table, so all three agree on what has run.
+
+To change a table, add a new file; never edit one that has already run:
+
+```sql
+-- supabase/migrations/20270115093000_add_expense_category.sql
+ALTER TABLE expenses ADD COLUMN category TEXT;
+```
+
+The local SQLite file (and the tests' default) still uses the tables in
+`backend/app.py`; a change there needs the same edit, so both stay alike.
 
 ## Accounts
 

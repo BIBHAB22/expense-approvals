@@ -2,7 +2,7 @@
 
 By default each test gets a new SQLite file. To run the same tests on PostgreSQL,
 point TEST_DATABASE_URL at an empty, throwaway database; every table in it is
-dropped before each test:
+dropped before each test, and the migrations run again:
 
     TEST_DATABASE_URL=postgresql://localhost/expenses_test .venv/bin/pytest
 """
@@ -25,4 +25,5 @@ def db_target(tmp_path):
         return str(tmp_path / "test.db")
     with closing(dbmod.connect(url)) as conn:
         conn.execute("DROP TABLE IF EXISTS receipts, expenses, invites, sessions, users CASCADE")
+        conn.execute("DROP SCHEMA IF EXISTS supabase_migrations CASCADE")   # so the migrations run again
     return url
