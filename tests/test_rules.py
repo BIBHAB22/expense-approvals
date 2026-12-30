@@ -29,7 +29,7 @@ MARIA_ID, MIKE_ID = 3, 4
 
 @pytest.fixture
 def db_path(db_target):
-    return db_target   # a new SQLite file, or a clean PostgreSQL database (see conftest.py)
+    return db_target   # a clean local PostgreSQL test database (see conftest.py)
 
 
 @pytest.fixture
@@ -160,7 +160,7 @@ def test_manager_cannot_approve_own_expense_via_raw_http(app, db_path):
 
     # And even code that skips the API entirely is stopped by the database.
     with closing(connect(db_path)) as conn, pytest.raises(IntegrityError):
-        conn.execute("UPDATE expenses SET decided_by = submitter_id WHERE id = ?", (mine["id"],))
+        conn.execute("UPDATE expenses SET decided_by = submitter_id WHERE id = %s", (mine["id"],))
 
 
 # 3. Clicking Approve twice counts once.

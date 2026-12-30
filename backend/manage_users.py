@@ -6,8 +6,7 @@ Run from the project folder (the same folder you start the server from):
     .venv/bin/python backend/manage_users.py reset-password someone@company.com
     .venv/bin/python backend/manage_users.py set-email "Your Name" you@company.com
 
-With DATABASE_URL set (in the environment or in .env) it works on the PostgreSQL
-database; otherwise on the local SQLite file.
+It works on the PostgreSQL database in DATABASE_URL (from the environment or .env).
 
 Passwords are typed at a hidden prompt and only their hash is stored.
 After the first admin exists, add everyone else from the People screen in the app;
@@ -70,26 +69,26 @@ def main() -> int:
             print(f"Admin {name} created. Sign in at http://127.0.0.1:8765 with {email}.")
 
         elif args.command == "reset-password":
-            row = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+            row = conn.execute("SELECT id FROM users WHERE email = %s", (email,)).fetchone()
             if row is None:
                 print(f"No account for {email}.")
                 return 1
             password = ask_password()
             with conn:
-                conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), row["id"]))
+                conn.execute("UPDATE users SET password_hash = %s WHERE id = %s", (hash_password(password), row["id"]))
                 # Sign them out everywhere and cancel any open invite.
-                conn.execute("DELETE FROM sessions WHERE user_id = ?", (row["id"],))
-                conn.execute("DELETE FROM invites WHERE user_id = ?", (row["id"],))
+                conn.execute("DELETE FROM sessions WHERE user_id = %s", (row["id"],))
+                conn.execute("DELETE FROM invites WHERE user_id = %s", (row["id"],))
             print(f"Password for {email} changed.")
 
         else:  # set-email
-            rows = conn.execute("SELECT id FROM users WHERE name = ?", (args.name,)).fetchall()
+            rows = conn.execute("SELECT id FROM users WHERE name = %s", (args.name,)).fetchall()
             if len(rows) != 1:
                 print(f"Found {len(rows)} accounts named {args.name!r}; need exactly one.")
                 return 1
             try:
                 with conn:
-                    conn.execute("UPDATE users SET email = ? WHERE id = ?", (email, rows[0]["id"]))
+                    conn.execute("UPDATE users SET email = %s WHERE id = %s", (email, rows[0]["id"]))
             except IntegrityError:
                 print(f"{email} is already used by another account.")
                 return 1

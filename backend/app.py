@@ -1,8 +1,8 @@
-"""Expense approval API: FastAPI + PostgreSQL (or SQLite).
+"""Expense approval API: FastAPI + PostgreSQL.
 
-Database: set DATABASE_URL to a PostgreSQL connection string (for example a free
-Supabase project) to keep the data there. Without it the data is kept in a
-local SQLite file, expenses.db (or the file named by EXPENSES_DB).
+Database: DATABASE_URL is the PostgreSQL connection string (for example a free
+Supabase project), from the environment or the .env file. The tables come from
+the migration files in supabase/migrations, applied when the server starts.
 
 Accounts: there is no public sign-up. The first admin is created from the
 terminal (backend/manage_users.py). Admins then add people by name and email;
@@ -50,59 +50,7 @@ INVITE_HOURS = 72
 ROLES = ("staff", "manager", "admin")
 MIN_PASSWORD = 8
 
-USERS_TABLE = """
-CREATE TABLE IF NOT EXISTS {name} (
-    id             INTEGER PRIMARY KEY,
-    name           TEXT NOT NULL,
-    email          TEXT UNIQUE COLLATE NOCASE,   -- what people sign in with
-    role           TEXT NOT NULL CHECK (role IN ('staff', 'manager', 'admin')),
-    password_hash  TEXT NOT NULL
-);
-"""
-
-# A photo or PDF of the receipt, at most one per expense.
-RECEIPTS_TABLE = """
-CREATE TABLE IF NOT EXISTS {name} (
-    expense_id    INTEGER PRIMARY KEY REFERENCES expenses(id) ON DELETE CASCADE,
-    content_type  TEXT    NOT NULL
-                  CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp', 'application/pdf')),
-    data          BLOB    NOT NULL,
-    uploaded_at   TEXT    NOT NULL
-);
-"""
-
-SCHEMA = USERS_TABLE.format(name="users") + """
-
-CREATE TABLE IF NOT EXISTS sessions (
-    token_hash  TEXT PRIMARY KEY,          -- SHA-256 of the cookie value; the token itself is never stored
-    user_id     INTEGER NOT NULL REFERENCES users(id),
-    expires_at  TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS invites (
-    token_hash  TEXT PRIMARY KEY,          -- SHA-256 of the emailed token; the token itself is never stored
-    user_id     INTEGER NOT NULL REFERENCES users(id),
-    expires_at  TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS expenses (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    submitter_id  INTEGER NOT NULL REFERENCES users(id),
-    -- Money (INR) is stored in whole paise (1/100 rupee) so there is no float rounding.
-    amount_cents  INTEGER NOT NULL CHECK (amount_cents > 0 AND amount_cents <= 10000000),
-    description   TEXT    NOT NULL CHECK (length(trim(description)) > 0),
-    status        TEXT    NOT NULL DEFAULT 'pending'
-                  CHECK (status IN ('pending', 'approved', 'rejected')),
-    decided_by    INTEGER REFERENCES users(id),
-    decided_at    TEXT,
-    created_at    TEXT    NOT NULL,
-    -- Last line of defence: the database itself refuses a self-approval.
-    CHECK (decided_by IS NULL OR decided_by <> submitter_id),
-    CHECK ((status = 'pending') = (decided_by IS NULL))
-);
-""" + RECEIPTS_TABLE.format(name="receipts")
-
-# PostgreSQL tables come from the migration files in supabase/migrations: one .sql
+# The tables come from the migration files in supabase/migrations: one .sql
 # file per change, applied in name order, each once (see apply_migrations).
 MIGRATIONS = HERE.parent / "supabase" / "migrations"
 
@@ -162,46 +110,19 @@ def apply_migrations(conn: Connection) -> list[str]:
             if version in done:
                 continue
             sql = path.read_text()
-            conn.raw.execute(sql)   # exactly as written, no placeholder rewriting
+            conn.execute(sql)
             conn.execute("INSERT INTO supabase_migrations.schema_migrations (version, statements, name)"
-                         " VALUES (?, ?, ?)", (version, [sql], name))
+                         " VALUES (%s, %s, %s)", (version, [sql], name))
             applied_now.append(version)
             print(f"[db] Applied migration {path.name}", flush=True)
     return applied_now
 
 
 def init_db(target: str) -> None:
-    """Bring the tables up to date. `target` is a SQLite file or a PostgreSQL URL."""
+    """Bring the tables up to date with the migration files."""
     conn = dbmod.connect(target)
     try:
-        if conn.postgres:
-            apply_migrations(conn)
-            return
-        sq = conn.raw
-        sq.executescript(SCHEMA)
-        # Older databases (no email column, or no admin role): rebuild the users
-        # table, keeping every row and id, so every expense link survives.
-        users_sql = sq.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
-        ).fetchone()[0]
-        if "email" not in users_sql:
-            sq.executescript(
-                "PRAGMA foreign_keys = OFF; BEGIN;"
-                + USERS_TABLE.format(name="users_new")
-                + "INSERT INTO users_new (id, name, role, password_hash)"
-                  " SELECT id, name, role, password_hash FROM users;"
-                  "DROP TABLE users; ALTER TABLE users_new RENAME TO users; COMMIT;"
-            )
-        # Receipts tables made before PDFs were allowed: rebuild with the wider check.
-        receipts_sql = sq.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'receipts'"
-        ).fetchone()[0]
-        if "application/pdf" not in receipts_sql:
-            sq.executescript(
-                "BEGIN;" + RECEIPTS_TABLE.format(name="receipts_new")
-                + "INSERT INTO receipts_new SELECT * FROM receipts;"
-                  "DROP TABLE receipts; ALTER TABLE receipts_new RENAME TO receipts; COMMIT;"
-            )
+        apply_migrations(conn)
     finally:
         conn.close()
 
@@ -230,7 +151,7 @@ def create_user(conn: Connection, name: str, email: str, role: str,
     stored = hash_password(password if password is not None else secrets.token_urlsafe(32))
     with conn:
         return conn.execute(
-            "INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?) RETURNING id",
+            "INSERT INTO users (name, email, role, password_hash) VALUES (%s, %s, %s, %s) RETURNING id",
             (name, email, role, stored),
         ).fetchone()["id"]
 
@@ -240,9 +161,9 @@ def create_invite(conn: Connection, user_id: int) -> str:
     token = secrets.token_urlsafe(32)
     expires = (datetime.now(timezone.utc) + timedelta(hours=INVITE_HOURS)).isoformat()
     with conn:
-        conn.execute("DELETE FROM invites WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM invites WHERE user_id = %s", (user_id,))
         conn.execute(
-            "INSERT INTO invites (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+            "INSERT INTO invites (token_hash, user_id, expires_at) VALUES (%s, %s, %s)",
             (token_hash(token), user_id, expires),
         )
     return token
@@ -315,7 +236,7 @@ class AssistantReceiptIn(BaseModel):
 # ---------- app ----------
 
 def create_app(db_target: str | None = None) -> FastAPI:
-    """db_target: a SQLite file or a PostgreSQL URL; by default DATABASE_URL, else expenses.db."""
+    """db_target: a PostgreSQL URL; by default DATABASE_URL."""
     db_target = db_target or dbmod.default_target()
     # Set COOKIE_SECURE=1 when served over HTTPS, so the cookie is never sent in clear text.
     cookie_secure = os.environ.get("COOKIE_SECURE") == "1"
@@ -335,7 +256,7 @@ def create_app(db_target: str | None = None) -> FastAPI:
         now = datetime.now(timezone.utc).isoformat()
         user = db.execute(
             "SELECT u.id, u.name, u.email, u.role FROM sessions s JOIN users u ON u.id = s.user_id"
-            " WHERE s.token_hash = ? AND s.expires_at > ?",
+            " WHERE s.token_hash = %s AND s.expires_at > %s",
             (token_hash(session), now),
         ).fetchone()
         if user is None:
@@ -375,9 +296,9 @@ def create_app(db_target: str | None = None) -> FastAPI:
         token = secrets.token_urlsafe(32)
         now = datetime.now(timezone.utc)
         with db:
-            db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now.isoformat(),))
+            db.execute("DELETE FROM sessions WHERE expires_at <= %s", (now.isoformat(),))
             db.execute(
-                "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (%s, %s, %s)",
                 (token_hash(token), row["id"], (now + timedelta(hours=SESSION_HOURS)).isoformat()),
             )
         response.set_cookie(
@@ -390,7 +311,7 @@ def create_app(db_target: str | None = None) -> FastAPI:
 
     @app.post("/api/login")
     def login(body: LoginIn, response: Response, db: Connection = Depends(get_db)):
-        row = db.execute("SELECT * FROM users WHERE email = ?", (body.email.lower(),)).fetchone()
+        row = db.execute("SELECT * FROM users WHERE email = %s", (body.email.lower(),)).fetchone()
         ok = verify_password(body.password, row["password_hash"] if row else _DUMMY_HASH)
         if row is None or not ok:
             raise HTTPException(401, "Wrong email or password")
@@ -400,16 +321,16 @@ def create_app(db_target: str | None = None) -> FastAPI:
     def accept_invite(body: AcceptInviteIn, response: Response, db: Connection = Depends(get_db)):
         now = datetime.now(timezone.utc).isoformat()
         invite = db.execute(
-            "SELECT user_id FROM invites WHERE token_hash = ? AND expires_at > ?",
+            "SELECT user_id FROM invites WHERE token_hash = %s AND expires_at > %s",
             (token_hash(body.token), now),
         ).fetchone()
         if invite is None:
             raise HTTPException(400, "This invite link is invalid, used or expired. Ask your admin for a new one.")
         with db:
-            db.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+            db.execute("UPDATE users SET password_hash = %s WHERE id = %s",
                        (hash_password(body.password), invite["user_id"]))
-            db.execute("DELETE FROM invites WHERE user_id = ?", (invite["user_id"],))   # one use only
-        row = db.execute("SELECT * FROM users WHERE id = ?", (invite["user_id"],)).fetchone()
+            db.execute("DELETE FROM invites WHERE user_id = %s", (invite["user_id"],))   # one use only
+        row = db.execute("SELECT * FROM users WHERE id = %s", (invite["user_id"],)).fetchone()
         return start_session(db, response, row)
 
     @app.post("/api/logout")
@@ -420,7 +341,7 @@ def create_app(db_target: str | None = None) -> FastAPI:
     ):
         if session:
             with db:
-                db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash(session),))
+                db.execute("DELETE FROM sessions WHERE token_hash = %s", (token_hash(session),))
         response.delete_cookie(SESSION_COOKIE, path="/")
         return {"ok": True}
 
@@ -491,7 +412,7 @@ def create_app(db_target: str | None = None) -> FastAPI:
             rows = db.execute(SELECT_EXPENSE + " ORDER BY e.id DESC")
         else:
             rows = db.execute(
-                SELECT_EXPENSE + " WHERE e.submitter_id = ? ORDER BY e.id DESC",
+                SELECT_EXPENSE + " WHERE e.submitter_id = %s ORDER BY e.id DESC",
                 (user["id"],),
             )
         return [expense_out(r) for r in rows]
@@ -508,10 +429,10 @@ def create_app(db_target: str | None = None) -> FastAPI:
         with db:
             new_id = db.execute(
                 "INSERT INTO expenses (submitter_id, amount_cents, description, created_at)"
-                " VALUES (?, ?, ?, ?) RETURNING id",
+                " VALUES (%s, %s, %s, %s) RETURNING id",
                 (user["id"], cents, body.description, now),
             ).fetchone()["id"]
-        row = db.execute(SELECT_EXPENSE + " WHERE e.id = ?", (new_id,)).fetchone()
+        row = db.execute(SELECT_EXPENSE + " WHERE e.id = %s", (new_id,)).fetchone()
         return expense_out(row)
 
     @app.post("/api/assistant/receipt")
@@ -528,7 +449,7 @@ def create_app(db_target: str | None = None) -> FastAPI:
         db: Connection = Depends(get_db),
     ):
         no_admin(user)
-        row = db.execute("SELECT submitter_id, status FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+        row = db.execute("SELECT submitter_id, status FROM expenses WHERE id = %s", (expense_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "Expense not found")
         if row["submitter_id"] != user["id"]:
@@ -543,7 +464,7 @@ def create_app(db_target: str | None = None) -> FastAPI:
         now = datetime.now(timezone.utc).isoformat()
         with db:
             db.execute(
-                "INSERT INTO receipts (expense_id, content_type, data, uploaded_at) VALUES (?, ?, ?, ?)"
+                "INSERT INTO receipts (expense_id, content_type, data, uploaded_at) VALUES (%s, %s, %s, %s)"
                 " ON CONFLICT (expense_id) DO UPDATE SET content_type = excluded.content_type,"
                 " data = excluded.data, uploaded_at = excluded.uploaded_at",
                 (expense_id, kind, data, now),
@@ -555,7 +476,7 @@ def create_app(db_target: str | None = None) -> FastAPI:
         no_admin(user)
         row = db.execute(
             "SELECT e.submitter_id, r.content_type, r.data FROM expenses e"
-            " JOIN receipts r ON r.expense_id = e.id WHERE e.id = ?", (expense_id,)
+            " JOIN receipts r ON r.expense_id = e.id WHERE e.id = %s", (expense_id,)
         ).fetchone()
         # Staff may only see their own; a missing and a forbidden receipt look the same to them.
         if row is None or (user["role"] != "manager" and row["submitter_id"] != user["id"]):
@@ -579,16 +500,16 @@ def create_app(db_target: str | None = None) -> FastAPI:
             # and was not submitted by this manager. A second click, or two
             # managers clicking at once, finds no pending row and changes nothing.
             cur = db.execute(
-                "UPDATE expenses SET status = ?, decided_by = ?, decided_at = ?"
-                " WHERE id = ? AND status = 'pending' AND submitter_id <> ?",
+                "UPDATE expenses SET status = %s, decided_by = %s, decided_at = %s"
+                " WHERE id = %s AND status = 'pending' AND submitter_id <> %s",
                 (new_status, user["id"], now, expense_id, user["id"]),
             )
         if cur.rowcount == 1:
-            row = db.execute(SELECT_EXPENSE + " WHERE e.id = ?", (expense_id,)).fetchone()
+            row = db.execute(SELECT_EXPENSE + " WHERE e.id = %s", (expense_id,)).fetchone()
             return expense_out(row)
 
         # Nothing changed: work out why, for a clear error.
-        row = db.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+        row = db.execute("SELECT * FROM expenses WHERE id = %s", (expense_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "Expense not found")
         if row["submitter_id"] == user["id"]:

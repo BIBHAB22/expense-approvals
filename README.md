@@ -1,15 +1,14 @@
 # Expense approvals
 
-FastAPI backend on PostgreSQL (or a local SQLite file), a one-file React page, pytest tests.
+FastAPI backend on PostgreSQL (a free Supabase project works), a one-file React page, pytest tests.
 
 ```
 backend/app.py           API, schema, sign-in, rules
-backend/db.py            database layer: PostgreSQL when DATABASE_URL is set, else SQLite
+backend/db.py            PostgreSQL connection (DATABASE_URL)
 backend/manage_users.py  terminal tool: create the first admin, reset passwords, set emails
-backend/copy_to_postgres.py  one-time copy of expenses.db into PostgreSQL
 supabase/migrations/     PostgreSQL tables: one .sql file per change
 frontend/index.html   React page (served at /)
-tests/test_rules.py   five tests
+tests/                pytest tests (rules, assistant, receipts)
 NOTES.md              what the AI wrote, one mistake, how it was found
 ```
 
@@ -18,6 +17,8 @@ NOTES.md              what the AI wrote, one mistake, how it was found
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
+
+Set up the database first (see Database below), then:
 
 Create your admin account (once). It asks for a password at a hidden prompt:
 
@@ -33,25 +34,29 @@ Open http://127.0.0.1:8765. The page loads React from unpkg.com, so it needs int
 
 ## Database
 
-Without settings, the data is kept in a local SQLite file, `expenses.db`. To keep it
-in PostgreSQL instead, for example a free [Supabase](https://supabase.com) project:
+The data lives in PostgreSQL, for example a free [Supabase](https://supabase.com) project.
 
 1. In Supabase, create a project, click **Connect** and copy the **Session pooler**
-   connection string. Put your database password in place of `[YOUR-PASSWORD]`.
-2. Copy `.env.example` to `.env` and set `DATABASE_URL` to that string. `.env` is in
-   `.gitignore`: never commit it, it holds the database password.
-3. To bring over the accounts and expenses you already have (once):
+   connection string (its host ends in `pooler.supabase.com`). Put your database
+   password in place of `[YOUR-PASSWORD]`. Use a password of letters and numbers only:
+   `@`, `:` or `/` in it break the string.
+2. Make a file named `.env` in the project folder with that string on one line:
 
-   ```bash
-   .venv/bin/python backend/copy_to_postgres.py
+   ```
+   DATABASE_URL=postgresql://postgres.<project-ref>:<password>@aws-1-<region>.pooler.supabase.com:5432/postgres
    ```
 
-4. Start the server as usual. It reads `.env` and prints `[db] Using PostgreSQL at ...`.
-   The tables are created by the app the first time it starts (see Migrations).
+   `.env` is in `.gitignore`: never commit it, it holds the database password. Email
+   settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `MAIL_FROM`) can go
+   in it too.
+3. Start the server. It reads `.env`, creates or updates the tables (see Migrations)
+   and prints `[db] Using PostgreSQL at ...`.
 
 On a host such as Render, set `DATABASE_URL` in the host's environment settings instead
 of a `.env` file. Supabase's free plan pauses a project after a week without use;
-resume it from the Supabase dashboard (the data is kept).
+resume it from the Supabase dashboard (the data is kept). The tables have row level
+security on with no policies, so Supabase's public web API can't read them; the app
+connects as the database owner and isn't affected.
 
 ## Migrations
 
@@ -67,9 +72,6 @@ To change a table, add a new file; never edit one that has already run:
 -- supabase/migrations/20270115093000_add_expense_category.sql
 ALTER TABLE expenses ADD COLUMN category TEXT;
 ```
-
-The local SQLite file (and the tests' default) still uses the tables in
-`backend/app.py`; a change there needs the same edit, so both stay alike.
 
 ## Accounts
 
@@ -148,12 +150,16 @@ needs internet and takes a little longer. Clear printed receipts work best.
 .venv/bin/pytest -v
 ```
 
-The tests use a new SQLite file each. To run the same tests on PostgreSQL, point
-`TEST_DATABASE_URL` at an empty throwaway database (every table in it is dropped):
+The tests need a local PostgreSQL with an empty, throwaway database. Every table in it
+is dropped before each test, so they refuse to run against anything but `localhost`
+(never your Supabase project). Make it once:
 
 ```bash
-TEST_DATABASE_URL=postgresql://localhost/expenses_test .venv/bin/pytest -v
+createdb expenses_test
 ```
+
+To use a different local database, set `TEST_DATABASE_URL`, for example
+`TEST_DATABASE_URL=postgresql://localhost:5433/expenses_test .venv/bin/pytest -v`.
 
 ## API
 
