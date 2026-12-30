@@ -164,6 +164,10 @@ createdb expenses_test
 To use a different local database, set `TEST_DATABASE_URL`, for example
 `TEST_DATABASE_URL=postgresql://localhost:5433/expenses_test .venv/bin/pytest -v`.
 
+On GitHub the tests run by themselves on every pull request and every push to `main`
+(`.github/workflows/tests.yml`), against a fresh PostgreSQL that exists only for that
+run. The result shows on the pull request: merge only when it's green.
+
 ## API
 
 | Method | Path | Who |
