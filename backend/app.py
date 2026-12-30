@@ -47,6 +47,11 @@ SESSION_COOKIE = "session"
 SESSION_HOURS = 8
 INVITE_HOURS = 72
 
+# Password guessing: after LOGIN_MAX_FAILURES wrong passwords for one email within
+# LOGIN_LOCK_MINUTES, that email can't sign in for LOGIN_LOCK_MINUTES.
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCK_MINUTES = 15
+
 ROLES = ("staff", "manager", "admin")
 MIN_PASSWORD = 8
 
@@ -311,10 +316,34 @@ def create_app(db_target: str | None = None) -> FastAPI:
 
     @app.post("/api/login")
     def login(body: LoginIn, response: Response, db: Connection = Depends(get_db)):
-        row = db.execute("SELECT * FROM users WHERE email = %s", (body.email.lower(),)).fetchone()
+        email = body.email.lower()
+        now = datetime.now(timezone.utc)
+        window_start = (now - timedelta(minutes=LOGIN_LOCK_MINUTES)).isoformat()
+
+        # Too many wrong passwords lately: refuse before even checking this one.
+        recent = db.execute(
+            "SELECT failed_at FROM login_failures WHERE email = %s AND failed_at > %s"
+            " ORDER BY failed_at DESC LIMIT %s",
+            (email, window_start, LOGIN_MAX_FAILURES),
+        ).fetchall()
+        if len(recent) >= LOGIN_MAX_FAILURES:
+            unlock = datetime.fromisoformat(recent[0]["failed_at"]) + timedelta(minutes=LOGIN_LOCK_MINUTES)
+            minutes = max(1, -(-int((unlock - now).total_seconds()) // 60))   # round up
+            raise HTTPException(
+                429, f"Too many wrong passwords. Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
+                headers={"Retry-After": str(minutes * 60)},
+            )
+
+        row = db.execute("SELECT * FROM users WHERE email = %s", (email,)).fetchone()
         ok = verify_password(body.password, row["password_hash"] if row else _DUMMY_HASH)
         if row is None or not ok:
+            with db:
+                db.execute("DELETE FROM login_failures WHERE failed_at <= %s", (window_start,))
+                db.execute("INSERT INTO login_failures (email, failed_at) VALUES (%s, %s)",
+                           (email, now.isoformat()))
             raise HTTPException(401, "Wrong email or password")
+        with db:
+            db.execute("DELETE FROM login_failures WHERE email = %s", (email,))   # a fresh start
         return start_session(db, response, row)
 
     @app.post("/api/invites/accept")
